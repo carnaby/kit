@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+
+# docs/ stays private (synced to Tabula): briefs, specs, plans, handoff, agent knowledge
+docs/
+.superpowers/
+
+# local Claude Code settings
+.claude/settings.local.json
