@@ -10,3 +10,22 @@ export {
   SecretsKeyConfigError,
   secretsKeyId,
 } from './cipher.ts';
+export { staticHttpCredential, vaultBindingGuard, vaultHttpCredential } from './credentials.ts';
+export {
+  isSecretError,
+  SecretBindingError,
+  type SecretError,
+  SecretNotFoundError,
+  SecretsDisabledError,
+  SecretUnreadableError,
+} from './errors.ts';
+export { getResolvedSecretValues, rememberSecretValue, sanitize } from './redaction.ts';
+export {
+  type AuditSink,
+  SecretResolver,
+  type SecretResolverOptions,
+  type SecretRow,
+  type SecretStore,
+  type SecretVersion,
+  type SmtpTarget,
+} from './resolver.ts';

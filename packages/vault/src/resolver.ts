@@ -1,0 +1,157 @@
+import type { AttachableCredential } from '@carnaby/safe-fetch';
+import { describeRequestTarget, httpBindingMatches } from './binding/http.ts';
+import { describeSecretBinding, smtpBindingMatches } from './binding/smtp.ts';
+import type { SecretBinding } from './binding/types.ts';
+import type { Keyring } from './cipher.ts';
+import {
+  SecretBindingError,
+  SecretNotFoundError,
+  SecretsDisabledError,
+  SecretUnreadableError,
+} from './errors.ts';
+import { rememberSecretValue } from './redaction.ts';
+
+/** One stored secret: metadata, binding and the sealed value, as one read of the application's table. */
+export interface SecretRow {
+  id: string;
+  ref: string;
+  /** Owner of the row when one table holds secrets of several users; part of the AAD through `aadFor`. */
+  owner?: string;
+  revision: number;
+  binding: SecretBinding;
+  keyId: string;
+  sealed: string;
+}
+
+/**
+ * The application's secret table. `U` is the application's use context (who uses the secret and for what); the
+ * resolver only passes it on. Scoping rows to an owner is the store's job.
+ */
+export interface SecretStore<U> {
+  readonly enabled: boolean;
+  get(ref: string): Promise<SecretRow | null>;
+  /** Called after a value was opened or a binding check passed (last use, a `used` audit; dedupe is the app's). */
+  recordUse(row: SecretRow, use: U): Promise<void>;
+}
+
+export interface AuditSink<U> {
+  /** A secret was asked for a target outside its binding; `target` has no query. */
+  useDenied(row: SecretRow, target: string, use: U): Promise<void>;
+}
+
+export interface SecretResolverOptions<U> {
+  store: SecretStore<U>;
+  /** null = vault disabled. */
+  keyring: Keyring | null;
+  /** The AAD the row was sealed with, usually `secretRowAad` with the application's label. */
+  aadFor: (row: SecretRow) => string;
+  audit?: AuditSink<U>;
+}
+
+export interface SmtpTarget {
+  host: string;
+  port: number;
+  user: string | undefined;
+}
+
+export interface SecretVersion {
+  id: string;
+  revision: number;
+  binding: SecretBinding;
+}
+
+/**
+ * The only place that decrypts a secret: on every use, without a cache, from the very row whose binding it checked
+ * (one read per call), and only for a target matching that binding.
+ */
+export class SecretResolver<U> {
+  readonly #store: SecretStore<U>;
+  readonly #keyring: Keyring | null;
+  readonly #aadFor: (row: SecretRow) => string;
+  readonly #audit: AuditSink<U> | undefined;
+
+  constructor({ store, keyring, aadFor, audit }: SecretResolverOptions<U>) {
+    this.#store = store;
+    this.#keyring = keyring;
+    this.#aadFor = aadFor;
+    this.#audit = audit;
+  }
+
+  get enabled(): boolean {
+    return this.#store.enabled && this.#keyring !== null;
+  }
+
+  async resolveForHttp(ref: string, url: string, use: U): Promise<AttachableCredential> {
+    const { row, keyring } = await this.#read(ref);
+    const binding = row.binding;
+    if (binding.kind !== 'http' || !httpBindingMatches(binding, url).ok) {
+      throw await this.#deny(ref, row, describeRequestTarget(url), use);
+    }
+    const value = this.#open(ref, row, keyring);
+    await this.#store.recordUse(row, use);
+    return { placement: binding.placement, paramName: binding.paramName, value };
+  }
+
+  async resolveForSmtp(ref: string, target: SmtpTarget, use: U): Promise<{ value: string }> {
+    const { row, keyring } = await this.#read(ref);
+    const binding = row.binding;
+    if (binding.kind !== 'smtp' || !smtpBindingMatches(binding, target)) {
+      throw await this.#deny(ref, row, `smtp://${target.user ?? ''}@${target.host}:${target.port}`, use);
+    }
+    const value = this.#open(ref, row, keyring);
+    await this.#store.recordUse(row, use);
+    return { value };
+  }
+
+  /** Binding check and use record without decrypting, for clients that attach the key themselves. */
+  async checkHttpUse(ref: string, url: string, use: U): Promise<void> {
+    const { row, keyring } = await this.#read(ref);
+    const binding = row.binding;
+    if (binding.kind !== 'http' || !httpBindingMatches(binding, url).ok) {
+      throw await this.#deny(ref, row, describeRequestTarget(url), use);
+    }
+    if (!keyring.knows(row.keyId)) {
+      throw new SecretUnreadableError(ref);
+    }
+    await this.#store.recordUse(row, use);
+  }
+
+  /**
+   * Identity, revision and binding of the current row, without decrypting or recording a use; null when the vault is
+   * disabled or the secret is missing. A deleted and re-created secret starts again at revision 1, so a cache of the
+   * value keys on `id` too.
+   */
+  async getVersion(ref: string): Promise<SecretVersion | null> {
+    if (!this.enabled) {
+      return null;
+    }
+    const row = await this.#store.get(ref);
+    return row ? { id: row.id, revision: row.revision, binding: row.binding } : null;
+  }
+
+  async #read(ref: string): Promise<{ row: SecretRow; keyring: Keyring }> {
+    const keyring = this.#keyring;
+    if (!this.#store.enabled || keyring === null) {
+      throw new SecretsDisabledError();
+    }
+    const row = await this.#store.get(ref);
+    if (!row) {
+      throw new SecretNotFoundError(ref);
+    }
+    return { row, keyring };
+  }
+
+  #open(ref: string, row: SecretRow, keyring: Keyring): string {
+    const value = keyring.open(row.keyId, row.sealed, this.#aadFor(row));
+    if (value === null) {
+      throw new SecretUnreadableError(ref);
+    }
+    rememberSecretValue(value);
+    return value;
+  }
+
+  async #deny(ref: string, row: SecretRow, target: string, use: U): Promise<SecretBindingError> {
+    await this.#audit?.useDenied(row, target, use);
+    return new SecretBindingError(ref, target, describeSecretBinding(row.binding));
+  }
+}
