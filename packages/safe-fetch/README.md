@@ -87,8 +87,8 @@ Rules worth knowing:
   `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. A name never reaches a link-local or a cloud metadata
   address, however it resolves.
 - An **address or range** entry opens its addresses to every host name that resolves into them, listed or not,
-  including a public name an attacker controls. List loopback or another sensitive address only if no
-  user-supplied URL can reach it.
+  including a public name an attacker controls, except link-local and cloud metadata addresses: those only a URL
+  naming the IP itself reaches. List loopback or another sensitive address only if no user-supplied URL can reach it.
 - `localhost` is refused as a name. To reach the machine itself, list `127.0.0.1` (and `::1`).
 - A cloud metadata address (such as `169.254.169.254`) opens only through an entry that names exactly that address,
   never through a range that covers it.

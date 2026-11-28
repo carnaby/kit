@@ -4,9 +4,10 @@
  *
  * Entries are host names (exact, or "*.lan" for every name below lan), IP addresses and CIDR ranges. A name or an
  * address may carry a port ("media-app:3000", "[::1]:8080"); an entry without one allows every port. A name entry
- * trusts that name's DNS answers only into the ordinary LAN ranges below: loopback, link-local and every other special
- * range opens only through an address entry that covers it, and a cloud metadata address only through an entry naming
- * exactly that address. `allowsAddress` is meant to be asked inside the socket's DNS lookup, so the address that is
+ * trusts that name's DNS answers only into the ordinary LAN ranges below: loopback and every other special range opens
+ * only through an address entry that covers it. Link-local and cloud metadata addresses are never reached through a
+ * name, whatever entry covers them: only a URL naming the IP itself reaches them, link-local through an entry that
+ * covers it, a metadata address only through an entry naming exactly that address. `allowsAddress` is meant to be asked inside the socket's DNS lookup, so the address that is
  * checked is the one connected to, and a DNS answer that changes cannot lead anywhere the list does not allow. The
  * lookup does not know the port, so a name's port restriction is enforced by the caller from the URL, through
  * `listsHost` or `namePorts`. The port of an address entry limits only URLs that name that IP literally:
@@ -14,7 +15,7 @@
  */
 import { BlockList, isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
-import { canonicalIp, METADATA_ADDRESSES } from './addresses.ts';
+import { canonicalIp, isMetadataAddress, METADATA_ADDRESSES } from './addresses.ts';
 
 export interface PrivateHosts {
   /** The entries in their canonical spelling, for the startup log. */
@@ -30,7 +31,10 @@ export interface PrivateHosts {
    * lookup cannot see.
    */
   namePorts(host: string): 'any' | readonly number[] | null;
-  /** Whether a connection to `ip`, which `host` resolved to (or is), is allowed, whatever the port. */
+  /**
+   * Whether a connection to `ip`, which `host` resolved to (or is), is allowed, whatever the port. A name never gets
+   * a link-local or metadata address; only the IP literal itself can.
+   */
   allowsAddress(host: string, ip: string): boolean;
 }
 
@@ -280,6 +284,8 @@ export function parsePrivateHosts(
   const allowsAddress = (host: string, rawIp: string): boolean => {
     const ip = canonicalIp(rawIp);
     if (!ip || NEVER.has(ip)) return false;
+    // A name that resolves to link-local or metadata is an attack, not a configuration: no entry opens them to it.
+    if (canonicalIp(host) === null && isMetadataAddress(ip)) return false;
     // An exact entry with a port counts only for a URL naming that IP literally: `listsHost` has checked the port and
     // no DNS lookup happens. For a name the lookup cannot tell the port, so such an entry must not open the address.
     const literal = canonicalIp(host) === ip;

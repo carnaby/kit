@@ -230,13 +230,39 @@ describe('matching', () => {
   it('opens loopback only through an address entry, and metadata only through its exact address', () => {
     const local = parse('127.0.0.0/8, 169.254.0.0/16');
     expect(local.allowsAddress('x', '127.0.0.1')).toBe(true);
-    expect(local.allowsAddress('x', '169.254.10.10')).toBe(true);
-    expect(local.allowsAddress('x', '169.254.169.254')).toBe(false);
-    expect(parse('169.254.0.23').allowsAddress('x', '169.254.0.23')).toBe(true);
-    expect(local.allowsAddress('x', '169.254.0.23')).toBe(false);
+    // Link-local and metadata open only for a URL naming the IP; a name never reaches them.
+    expect(local.allowsAddress('169.254.10.10', '169.254.10.10')).toBe(true);
+    expect(local.allowsAddress('x', '169.254.10.10')).toBe(false);
+    expect(local.allowsAddress('169.254.169.254', '169.254.169.254')).toBe(false);
+    expect(parse('169.254.0.23').allowsAddress('169.254.0.23', '169.254.0.23')).toBe(true);
+    expect(parse('169.254.0.23').allowsAddress('x', '169.254.0.23')).toBe(false);
+    expect(local.allowsAddress('169.254.0.23', '169.254.0.23')).toBe(false);
     expect(local.allowsAddress('x', '0.0.0.0')).toBe(false);
-    expect(parse('169.254.169.254').allowsAddress('x', '169.254.169.254')).toBe(true);
+    expect(parse('169.254.169.254').allowsAddress('169.254.169.254', '169.254.169.254')).toBe(true);
+    expect(parse('169.254.169.254').allowsAddress('x', '169.254.169.254')).toBe(false);
     expect(parse('fd00::/8').allowsAddress('x', 'fd00:ec2::254')).toBe(false);
+  });
+
+  it('never lets a name reach a link-local or metadata address, whatever entry covers it', () => {
+    const hosts = parse(
+      'box.lan, *.lan, 169.254.0.0/16, 169.254.169.254, fe80::/10, fd00:ec2::254, 100.100.100.200',
+    );
+    for (const ip of [
+      '169.254.1.1',
+      '169.254.169.254',
+      '::ffff:169.254.1.1',
+      'fe80::1',
+      'fd00:ec2::254',
+      '100.100.100.200',
+    ]) {
+      for (const name of ['box.lan', 'nas.lan', 'attacker.example'])
+        expect(hosts.allowsAddress(name, ip), `${name} ${ip}`).toBe(false);
+    }
+    // The IP literal itself keeps what its entry opens.
+    for (const ip of ['169.254.1.1', '169.254.169.254', 'fe80::1', 'fd00:ec2::254', '100.100.100.200'])
+      expect(hosts.allowsAddress(ip, ip), ip).toBe(true);
+    // The same list still lets a listed name reach the LAN.
+    expect(hosts.allowsAddress('box.lan', '192.168.1.5')).toBe(true);
   });
 });
 

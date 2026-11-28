@@ -112,6 +112,7 @@ function addressAllowed(
 ): boolean {
   if (mode === 'public' || !privateHosts) return !isPrivateAddress(ip);
   // A name that resolves to link-local or metadata is an attack, not a configuration; only a literal reaches them.
+  // `allowsAddress` refuses it too; this check stays as defence in depth.
   if (isIP(hostname.replace(/^\[|\]$/g, '')) === 0 && isMetadataAddress(ip)) return false;
   if (privateHosts.allowsAddress(hostname, ip)) return true;
   return mode === 'mixed' && !isPrivateAddress(ip);
