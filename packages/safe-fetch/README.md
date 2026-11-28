@@ -1,0 +1,251 @@
+# @carnaby/safe-fetch
+
+An HTTP client for Node that refuses to reach private networks. It guards against server-side request forgery (SSRF):
+an attacker, or a mistake, that makes your server fetch an address on your own network, a cloud metadata endpoint
+or the machine itself.
+
+- Every hop is checked: the URL before any connection, and the IP address inside the socket's DNS lookup, so the
+  address that is validated is the address that is connected to (no DNS-rebinding window).
+- Redirects are followed by hand, at most 3, and each one goes through the same checks. A request with a body is
+  never redirected.
+- By default only public addresses over `https://` on port 443 can be reached. A short allowlist (`parsePrivateHosts`)
+  opens named hosts, addresses or ranges on your own network.
+- Credentials are attached per hop, only to hops your code accepts, and any echo of them is redacted from the
+  response. Errors carry a code and a few safe fields, never a URL path, a query, a cause or a secret.
+
+Node 24 or newer, ESM only. It depends on `undici`.
+
+```sh
+npm install @carnaby/safe-fetch
+```
+
+## Usage
+
+```ts
+import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+
+// Parse the allowlist once, at startup, and reuse the object (see "The allowlist" below).
+const privateHosts = parsePrivateHosts(process.env.ALLOW_PRIVATE_HOSTS);
+
+const response = await safeFetch(
+  'https://api.example.com/v1/items',
+  { headers: { accept: 'application/json' } },
+  { privateHosts },
+);
+console.log(response.status, await response.json());
+```
+
+`privateHosts: null` means public addresses only. `createSafeFetch` returns a `fetch`-compatible function for
+clients that take one. It accepts a URL string or a `URL` object, not a `Request`:
+
+```ts
+import { createSafeFetch, parsePrivateHosts } from '@carnaby/safe-fetch';
+
+const privateHosts = parsePrivateHosts('homeassistant.lan, 192.168.1.0/24');
+const guardedFetch = createSafeFetch({ privateHosts, userAgent: 'my-app/1.0' });
+
+const response = await guardedFetch('http://homeassistant.lan:8123/api/', { method: 'GET' });
+console.log(response.ok);
+```
+
+### Options
+
+| Option         | Default    | Meaning                                                                 |
+| -------------- | ---------- | ----------------------------------------------------------------------- |
+| `privateHosts` | required   | The parsed allowlist, or `null` for public addresses only.              |
+| `credentials`  | none       | `CredentialProvider` functions, called on every hop; see "Credentials". |
+| `beforeHop`    | none       | Called with every checked hop URL; see "The final URL".                 |
+| `limits`       | `'strict'` | `'strict'` or `'streaming'`; see "Limits".                              |
+| `maxBytes`     | 5 MB       | `strict` only. Can only be lowered.                                     |
+| `timeoutMs`    | 10 s       | The whole request, body included. In `strict` it can only be lowered.   |
+| `maxRedirects` | 3          | Can only be lowered.                                                    |
+| `userAgent`    | none       | Sent as `User-Agent` unless the caller's headers set one.               |
+
+A value that is not a finite number is ignored, so no bad option can lift a cap.
+
+## The allowlist
+
+`parsePrivateHosts(raw)` reads a comma- or whitespace-separated list, typically from an environment variable. Empty
+input gives `null` (public addresses only). An entry that cannot be used throws a `PrivateHostsError` that names the
+entry and what to write instead.
+
+| Entry      | Example                                             | Opens                                           |
+| ---------- | --------------------------------------------------- | ----------------------------------------------- |
+| Host name  | `homeassistant.lan`                                 | That name, over http or https, on any port.     |
+| Wildcard   | `*.lan`                                             | Every name below `lan` (not `lan` itself).      |
+| IP address | `192.168.1.20`, `::1`                               | Exactly that address.                           |
+| CIDR range | `192.168.1.0/24`                                    | The range. At least `/8` (IPv4) or `/7` (IPv6). |
+| Port       | `media-app:3000`, `192.168.1.20:8080`, `[::1]:8080` | The entry, on that port only.                   |
+
+Rules worth knowing:
+
+- Write bare entries: no `http://`, no user name. A range or a wildcard cannot carry a port.
+- A **name** entry trusts that name's DNS answers only into the ordinary LAN ranges: `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. A name never reaches loopback, link-local or a cloud metadata
+  address, however it resolves.
+- `localhost` is refused as a name. To reach the machine itself, list `127.0.0.1` (and `::1`).
+- A cloud metadata address (such as `169.254.169.254`) opens only through an entry that names exactly that address,
+  never through a range that covers it.
+- A port on an **address** entry limits only URLs that name that IP literally. Through DNS, such an entry opens
+  nothing.
+- A port on a **name** entry is enforced from the URL. It also opens `https` on that port to public addresses.
+- The unspecified address, multicast and reserved ranges are never allowed, and a range that would cover the
+  IPv4-mapped IPv6 block is refused: list IPv4 ranges as IPv4.
+
+**Parse the allowlist once and reuse the object.** Connection agents are cached by the identity of the
+`PrivateHosts` object, so a list parsed per request gets new agents and new connections every time. `entries` on the
+object holds the canonical spelling of every entry, for a startup log.
+
+### Modes
+
+Each hop runs in one of three modes, chosen from its URL and the allowlist. The mode decides which addresses the
+lookup accepts.
+
+| Mode     | When                                                                    | Addresses the connection may use                                                                             |
+| -------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `public` | No allowlist, or an IP literal the list does not cover.                 | Public addresses only. Only `https` on 443.                                                                  |
+| `mixed`  | A name over `https` on port 443, or on the port of a `name:port` entry. | Each address is public or allowed by the list.                                                               |
+| `lan`    | Plain `http`, another port, or an IP literal that the list covers.      | Each address must be allowed by the list. Plain http never reaches a public address the list does not cover. |
+
+A request that fails the mode's rules stops with `blocked_address`, `plain_http_not_allowed` or `port_not_allowed`.
+
+## Credentials
+
+A `CredentialProvider` runs on every hop, after that hop's URL passed all checks. It returns the secret to attach
+to that hop only, or throws to stop the request. The error it throws reaches your code unchanged.
+
+```ts
+import { type CredentialProvider, parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+
+const token = process.env.API_TOKEN ?? '';
+
+const apiCredential: CredentialProvider = async (url) => {
+  if (url.origin !== 'https://api.example.com') throw new Error('The token is for api.example.com only');
+  return { placement: 'bearer', paramName: null, value: token };
+};
+
+const response = await safeFetch('https://api.example.com/v1/me', undefined, {
+  privateHosts: parsePrivateHosts(undefined),
+  credentials: [apiCredential],
+});
+console.log(response.status);
+```
+
+`placement` is `'bearer'` (an `Authorization: Bearer` header), `'header'` (the header named by `paramName`) or
+`'query'` (the query parameter named by `paramName`). Query secrets are removed again from a redirect that echoes
+them, and attached afresh only if the next hop's provider accepts it.
+
+Put secrets in `credentials`, never in `init.headers`. When a redirect leaves the origin, the caller's own
+`Authorization`, `Cookie` and `Proxy-Authorization` headers are dropped, like native `fetch` does, but any other
+header you set in `init.headers` is sent on to the new origin. Credentials from providers are never carried over:
+each hop asks its providers again.
+
+The values a request sent are redacted from the response (headers, status text and body) in the spellings a server
+is likely to echo them: as they are, URL-encoded, JSON-escaped and as base64. A partial echo and any other
+transformation (a hash, hex, a value split across fields) is not caught. The companion package
+[`@carnaby/vault`](../vault/README.md) provides providers that read encrypted secrets bound to their target.
+
+## The final URL
+
+The response has no `url`: a request URL can carry a query secret. To learn where the request ended, use `beforeHop`.
+It is called with a **copy** of each checked hop URL, before any credential is attached, and its last call is the
+final URL. Throwing from it stops the request, and the error reaches your code unchanged.
+
+```ts
+import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+
+let finalUrl = '';
+const response = await safeFetch('https://example.com/short', undefined, {
+  privateHosts: parsePrivateHosts(undefined),
+  beforeHop: async (url) => {
+    finalUrl = `${url.origin}${url.pathname}`; // the query is left out of what we keep
+  },
+});
+console.log(response.status, finalUrl);
+```
+
+## Limits
+
+- `limits: 'strict'` (the default): at most 5 MB and 10 s, the body is read in full and redacted of echoed credential
+  values. It is `strict` unless the option is exactly the string `'streaming'`.
+- `limits: 'streaming'`: a 2xx body is streamed as it is, with no size cap, no redaction and no timeout unless
+  `timeoutMs` sets one. A body of any other status is read up to 64 kB and redacted. Use it for downloads and
+  server-sent events, with credentials you do not mind in the stream.
+
+The address checks, redirect rules, error rewriting and header redaction are the same in both modes. The response is a
+new global `Response`; `content-length`, `content-encoding` and `transfer-encoding` are dropped, because the body is
+already decoded.
+
+```ts
+import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+
+const response = await safeFetch(
+  'https://downloads.example.com/archive.tar',
+  { signal: AbortSignal.timeout(60_000) },
+  { privateHosts: parsePrivateHosts(undefined), limits: 'streaming', timeoutMs: 60_000 },
+);
+if (response.body) {
+  for await (const chunk of response.body) console.log(chunk.byteLength);
+}
+```
+
+## Errors
+
+Every failure of the request itself is a `SafeFetchError` with a `code`, a generic English `message`, and:
+
+- `hop`: 0 for the address you gave, then one more for each redirect;
+- `phase`: where it stopped: `url` (checks before any connection), `dns` (the answer inside the lookup), `connect`
+  (opening the connection) or `response`. For `timeout` and `aborted`, `response` means the headers had arrived;
+- `host`: a name or IP without path or query, set only for `blocked_address`, `plain_http_not_allowed` and
+  `port_not_allowed`.
+
+No error carries a URL path, a query, a `cause` or a secret, so it is safe to log. The caller's own abort reason is
+not kept either.
+
+| Code                     | Meaning                                                                                                   |
+| ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `invalid_url`            | Not a URL, not `http(s)`, a URL with a user name or password, or a `Request` passed to `createSafeFetch`. |
+| `plain_http_not_allowed` | `http://` to a host the allowlist does not list (or no allowlist).                                        |
+| `port_not_allowed`       | A port other than 443 for a host not listed with that port.                                               |
+| `blocked_address`        | The address, literal or resolved, is private, local or not allowed by the list.                           |
+| `redirect_rejected`      | A bad `Location`, a redirect from `https` to `http`, or a redirect of a request with a body.              |
+| `too_many_redirects`     | More redirects than `maxRedirects`.                                                                       |
+| `too_large`              | The body is over `maxBytes` (`strict`).                                                                   |
+| `timeout`                | `timeoutMs` ran out.                                                                                      |
+| `aborted`                | Your `AbortSignal` fired.                                                                                 |
+| `connect_failed`         | No connection was opened (refused, no such host, unreachable). Nothing reached the server.                |
+| `connection_lost`        | The connection opened and then broke. The request may have reached the server.                            |
+| `failed`                 | Any other failure.                                                                                        |
+
+Errors thrown by your own `beforeHop` or credential providers are not wrapped.
+
+```ts
+import { parsePrivateHosts, SafeFetchError, safeFetch } from '@carnaby/safe-fetch';
+
+try {
+  await safeFetch('http://192.0.2.10/', undefined, { privateHosts: parsePrivateHosts(undefined) });
+} catch (error) {
+  if (error instanceof SafeFetchError) {
+    console.log(error.code, error.hop, error.phase, error.host);
+  }
+}
+```
+
+## Other exports
+
+`isPrivateAddress`, `isMetadataAddress`, `canonicalIp` and `METADATA_ADDRESSES` expose the address classification.
+`redactEcho` and `redactEchoJson` apply the echo redaction to your own text or parsed JSON. The `dnsResolver` option
+and the `DnsResolver` type exist for tests; `@carnaby/vault/testing` has a fake resolver.
+
+## What it does not do
+
+- It does not make an arbitrary server trustworthy: it limits where requests go, not what an allowed host answers.
+- It does not read proxy environment variables or route through a proxy.
+- It does not keep cookies or cache anything.
+- It guards `safeFetch` calls only. A library that opens its own connections is not covered; give it
+  `createSafeFetch` if it accepts a `fetch`.
+- It runs on Node, not in a browser.
+
+## License
+
+MIT

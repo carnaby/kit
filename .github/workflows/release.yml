@@ -1,0 +1,36 @@
+# Releases with Changesets. A push to main opens (or updates) a "Version Packages" pull request; merging it publishes
+# the packages to npm through trusted publishing (OIDC): no npm token is stored in this repository.
+#
+# The first release of a new package is manual (npm publish by the maintainer): a trusted publisher can be configured
+# for a package only after it exists on npm. Add it in the package's npm settings once the first version is out.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency: release-${{ github.ref }}
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          publish-script: pnpm changeset publish
+        env:
+          NPM_CONFIG_PROVENANCE: true
