@@ -12,3 +12,6 @@ docs/
 
 # local Claude Code settings
 .claude/settings.local.json
+
+# local package tarballs for trying the packages in apps before a release
+.packs/
