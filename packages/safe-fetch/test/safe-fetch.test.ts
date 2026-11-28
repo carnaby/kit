@@ -542,6 +542,49 @@ describe('credential attachment and redirects', () => {
     expect([head.status, head.body]).toEqual([200, null]);
   });
 
+  it('refuses a credential with an unknown placement or no parameter name, before sending it', async () => {
+    const value = 'misplaced-secret-1';
+    const server = await startServer((req, res) => {
+      if (req.url === '/start') return res.writeHead(302, { location: '/next' }).end();
+      res.end('ok');
+    });
+    const bad: AttachableCredential[] = [
+      { placement: 'cookie' as never, paramName: 'sid', value },
+      { placement: 'header', paramName: '', value },
+      { placement: 'header', paramName: null, value },
+      { placement: 'query', paramName: '', value },
+      { placement: 'query', paramName: null, value },
+    ];
+    for (const credential of bad) {
+      const label = `${credential.placement} ${String(credential.paramName)}`;
+      const error = await failure(
+        safeFetch(`${server.origin}/x`, undefined, {
+          privateHosts: LOCAL,
+          credentials: [async () => credential],
+        }),
+      );
+      expect(error, label).toBeInstanceOf(SafeFetchError);
+      expect(error, label).toMatchObject({ code: 'failed', hop: 0, phase: 'url' });
+      expect(JSON.stringify({ ...error, m: error.message, s: error.stack }), label).not.toContain(value);
+    }
+    expect(server.requests).toEqual([]);
+
+    // On a redirect, the error names the hop the credential was given for.
+    const error = await failure(
+      safeFetch(`${server.origin}/start`, undefined, {
+        privateHosts: LOCAL,
+        credentials: [
+          async (url) =>
+            url.pathname === '/start'
+              ? { placement: 'bearer', paramName: null, value }
+              : { placement: 'header', paramName: '', value },
+        ],
+      }),
+    );
+    expect(error).toMatchObject({ code: 'failed', hop: 1, phase: 'url' });
+    expect(server.requests.map((r) => r.url)).toEqual(['/start']);
+  });
+
   it('sends its user agent unless the caller set one', async () => {
     const server = await startServer();
     await safeFetch(`${server.origin}/a`, undefined, { privateHosts: LOCAL, userAgent: 'kit-test/1.0' });
@@ -585,6 +628,40 @@ describe('POST', () => {
     expect(await res.json()).toEqual(ANSWER);
     expect(server.requests.map((r) => [r.method, r.url, r.body])).toEqual([['POST', '/v1/graphql', body]]);
     expect(server.requests[0]?.headers['content-type']).toBe('application/json');
+  });
+
+  it('sends a global FormData as multipart with its boundary and length', async () => {
+    const server = await api();
+    const form = new FormData();
+    form.append('note', 'hello');
+    form.append('file', new Blob(['file body'], { type: 'text/plain' }), 'a.txt');
+    const res = await safeFetch(
+      `${server.origin}/v1/upload`,
+      { method: 'POST', body: form },
+      { privateHosts: LOCAL },
+    );
+    expect(res.status).toBe(200);
+    const [request] = server.requests;
+    const contentType = String(request?.headers['content-type']);
+    expect(contentType).toMatch(/^multipart\/form-data; boundary=/);
+    expect(request?.headers['content-length']).toBe(String(Buffer.byteLength(request?.body ?? '')));
+    const parsed = await new Response(request?.body, { headers: { 'content-type': contentType } }).formData();
+    expect(parsed.get('note')).toBe('hello');
+    const file = parsed.get('file') as File;
+    expect([file.name, file.type, await file.text()]).toEqual(['a.txt', 'text/plain', 'file body']);
+  });
+
+  it('keeps the content type the caller set on a FormData body', async () => {
+    const server = await api();
+    const form = new FormData();
+    form.append('note', 'hello');
+    await safeFetch(
+      `${server.origin}/v1/upload`,
+      { method: 'POST', body: form, headers: { 'content-type': 'multipart/form-data; boundary=own' } },
+      { privateHosts: LOCAL },
+    );
+    expect(server.requests[0]?.headers['content-type']).toBe('multipart/form-data; boundary=own');
+    expect(server.requests[0]?.body).toContain('name="note"');
   });
 
   it('sends an empty POST without a content type, and a GET without a body', async () => {
@@ -714,6 +791,41 @@ describe('address checks on the connection', () => {
     expect(error).toMatchObject({ code: 'blocked_address', hop: 1, phase: 'dns', host: 'evil.example' });
     expect(error.message).not.toContain('collect');
     expect(error.cause).toBeUndefined();
+  });
+
+  it('redacts a value sent on an earlier hop from the host of a redirect hop', async () => {
+    const value = 'echoed-tok-1a2b3c4d';
+    let port = 0;
+    const server = await startServer((req, res) => {
+      const to: Record<string, string> = {
+        '/dns': `http://${value}.test:${port}/v1/x`,
+        '/port': `https://${value}.test:8443/v1/x`,
+      };
+      res.writeHead(302, { location: to[req.url ?? ''] ?? '/' }).end();
+    });
+    port = Number(new URL(server.origin).port);
+    // A provider without a binding, so the redirect hop reaches the address checks.
+    const credentials: CredentialProvider[] = [
+      async () => ({ placement: 'header', paramName: 'x-api-key', value }),
+    ];
+    const dns = await failure(
+      safeFetch(`${server.origin}/dns`, undefined, {
+        privateHosts: LOCAL,
+        credentials,
+        dnsResolver: fakeResolver(['127.0.0.2']),
+      }),
+    );
+    expect(dns).toMatchObject({ code: 'blocked_address', hop: 1, phase: 'dns', host: '[REDACTED].test' });
+    const ports = await failure(
+      safeFetch(`${server.origin}/port`, undefined, {
+        privateHosts: parsePrivateHosts(`127.0.0.1, ${value}.test:3000`),
+        credentials,
+      }),
+    );
+    expect(ports).toMatchObject({ code: 'port_not_allowed', hop: 1, phase: 'url', host: '[REDACTED].test' });
+    for (const error of [dns, ports]) {
+      expect(JSON.stringify({ ...error, m: error.message, s: error.stack })).not.toContain(value);
+    }
   });
 
   it('reports a refused connection as connect_failed without the address', async () => {

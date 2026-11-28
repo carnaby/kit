@@ -28,7 +28,8 @@ export interface SafeFetchErrorDetails {
 /**
  * A refused or failed request, safe to log: a generic English message and never a `cause`, a URL or a value.
  * `hop` is 0 for the address the caller gave and counts the redirects after it. `host` (a name or an IP, without
- * path or query) is set for `blocked_address`, `plain_http_not_allowed` and `port_not_allowed`.
+ * path or query) is set for `blocked_address`, `plain_http_not_allowed` and `port_not_allowed`; on a redirect hop, a
+ * credential value sent on an earlier hop is redacted from it.
  */
 export class SafeFetchError extends Error {
   readonly code: SafeFetchErrorCode;

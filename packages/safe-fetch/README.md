@@ -63,6 +63,9 @@ console.log(response.ok);
 
 A value that is not a finite number is ignored, so no bad option can lift a cap.
 
+A global `FormData` body is sent as `multipart/form-data` with its boundary and length, as `fetch` sends it. A
+`content-type` you set yourself is kept as it is, so leave it out for a `FormData` body.
+
 ## The allowlist
 
 `parsePrivateHosts(raw)` reads a comma- or whitespace-separated list, typically from an environment variable. Empty
@@ -138,7 +141,9 @@ console.log(response.status);
 ```
 
 `placement` is `'bearer'` (an `Authorization: Bearer` header), `'header'` (the header named by `paramName`) or
-`'query'` (the query parameter named by `paramName`). Query secrets are removed again from a redirect that echoes
+`'query'` (the query parameter named by `paramName`). A credential with any other placement, or a `'header'` or
+`'query'` credential without a `paramName`, stops the request with `failed` (phase `url`) before anything is sent.
+Query secrets are removed again from a redirect that echoes
 them, and attached afresh only if the next hop's provider accepts it.
 
 Put secrets in `credentials`, never in `init.headers`. When a redirect leaves the origin, the caller's own
@@ -175,8 +180,9 @@ console.log(response.status, finalUrl);
 - `limits: 'strict'` (the default): at most 5 MB and 10 s, the body is read in full and redacted of echoed credential
   values. It is `strict` unless the option is exactly the string `'streaming'`.
 - `limits: 'streaming'`: a 2xx body is streamed as it is, with no size cap, no redaction and no timeout unless
-  `timeoutMs` sets one. A body of any other status is read up to 64 kB and redacted. Use it for downloads and
-  server-sent events, with credentials you do not mind in the stream.
+  `timeoutMs` sets one. A body of any other status is read up to 64 kB and redacted; without `timeoutMs`, that read
+  is limited to 10 s (`timeout`, phase `response`). Use it for downloads and server-sent events, with credentials you
+  do not mind in the stream.
 
 The address checks, redirect rules, error rewriting and header redaction are the same in both modes. The response is a
 new global `Response`; `content-length`, `content-encoding` and `transfer-encoding` are dropped, because the body is
@@ -203,7 +209,8 @@ Every failure of the request itself is a `SafeFetchError` with a `code`, a gener
 - `phase`: where it stopped: `url` (checks before any connection), `dns` (the answer inside the lookup), `connect`
   (opening the connection) or `response`. For `timeout` and `aborted`, `response` means the headers had arrived;
 - `host`: a name or IP without path or query, set only for `blocked_address`, `plain_http_not_allowed` and
-  `port_not_allowed`.
+  `port_not_allowed`. On a redirect hop the host comes from the server's `Location`; a credential value sent on an
+  earlier hop is redacted from it (`[REDACTED].example.com`).
 
 No error carries a URL path, a query, a `cause` or a secret, so it is safe to log. The caller's own abort reason is
 not kept either.

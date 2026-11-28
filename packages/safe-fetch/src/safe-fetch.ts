@@ -3,10 +3,11 @@
  * providers, sent with its credentials attached here and nowhere else, and redirects are followed by hand so each
  * one goes through the same checks. Errors leave without a cause, a URL or a value.
  */
-import { fetch as undiciFetch } from 'undici';
+import { FormData as UndiciFormData, fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError } from './errors.ts';
 import { checkUrl, dispatcherFor, type Hop, redirectTarget } from './hop.ts';
 import type { PrivateHosts } from './private-hosts.ts';
+import { echoRedactor } from './redact.ts';
 import {
   combineSignals,
   type Deadline,
@@ -38,8 +39,8 @@ export interface SafeFetchOptions {
   /**
    * `strict` (the default): at most 5 MB and 10 s (both only lowerable), the body read and redacted of echoed
    * credential values. `streaming`: a 2xx body is streamed as it is (no cap, no redaction, no timeout unless
-   * `timeoutMs` sets one); any other body is read up to 64 kB and redacted. The address checks, redirects, error
-   * rewriting and header redaction are the same in both.
+   * `timeoutMs` sets one); any other body is read up to 64 kB and redacted, within 10 s when `timeoutMs` is not
+   * set. The address checks, redirects, error rewriting and header redaction are the same in both.
    */
   limits?: 'strict' | 'streaming';
   /** `strict` only: at most 5 MB (the default); a higher value is capped. */
@@ -70,11 +71,28 @@ async function fromCaller<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The request for one hop: a copy of the URL (plus query secrets) and the headers with the credentials. */
+/** The name of a header or query credential; one without a name is refused, never sent as `?=value`. */
+function paramNameOf(credential: AttachableCredential, hop: number): string {
+  const name = credential.paramName;
+  if (typeof name !== 'string' || name === '') {
+    throw new SafeFetchError('failed', 'A header or query credential has no parameter name', {
+      hop,
+      phase: 'url',
+    });
+  }
+  return name;
+}
+
+/**
+ * The request for one hop: a copy of the URL (plus query secrets) and the headers with the credentials. A credential
+ * with an unknown placement, or a header or query credential without a name, stops the request before anything is
+ * sent.
+ */
 function attach(
   url: URL,
   base: Headers,
   credentials: readonly AttachableCredential[],
+  hop: number,
 ): { target: URL; headers: Record<string, string> } {
   const headers: Record<string, string> = {};
   base.forEach((value, name) => {
@@ -82,12 +100,21 @@ function attach(
   });
   let search = url.search;
   for (const c of credentials) {
-    if (c.placement === 'bearer') headers.authorization = `Bearer ${c.value}`;
-    else if (c.placement === 'header') headers[(c.paramName ?? '').toLowerCase()] = c.value;
-    else {
-      // Appended as text, so the caller's own query string keeps its exact encoding.
-      const pair = `${encodeURIComponent(c.paramName ?? '')}=${encodeURIComponent(c.value)}`;
-      search = search ? `${search}&${pair}` : `?${pair}`;
+    switch (c.placement) {
+      case 'bearer':
+        headers.authorization = `Bearer ${c.value}`;
+        break;
+      case 'header':
+        headers[paramNameOf(c, hop).toLowerCase()] = c.value;
+        break;
+      case 'query': {
+        // Appended as text, so the caller's own query string keeps its exact encoding.
+        const pair = `${encodeURIComponent(paramNameOf(c, hop))}=${encodeURIComponent(c.value)}`;
+        search = search ? `${search}&${pair}` : `?${pair}`;
+        break;
+      }
+      default:
+        throw new SafeFetchError('failed', 'A credential has an unknown placement', { hop, phase: 'url' });
     }
   }
   const target = new URL(url.href);
@@ -127,6 +154,35 @@ function isStreamBody(body: unknown): boolean {
   return typeof (body as { getReader?: unknown } | null | undefined)?.getReader === 'function';
 }
 
+/**
+ * The request body for undici. Its fetch does not recognise the global `FormData` (another copy of the class) and
+ * would send the text "[object FormData]", so the entries are copied into undici's own: it is encoded as
+ * multipart with its boundary and length, and a content type the caller set is kept as it is, as fetch does.
+ */
+function requestBody(body: RequestInit['body']): UndiciRequestInit['body'] {
+  if (Object.prototype.toString.call(body) !== '[object FormData]' || body instanceof UndiciFormData) {
+    return (body ?? undefined) as UndiciRequestInit['body'];
+  }
+  const form = new UndiciFormData();
+  for (const [name, value] of body as FormData) form.append(name, value);
+  return form;
+}
+
+/**
+ * A redirect hop's host comes from the server's `Location`, which can echo a value sent on an earlier hop: such a
+ * host is redacted from the error. The first hop's host is the caller's own.
+ */
+function withoutEchoedHost(error: SafeFetchError, sent: readonly string[]): SafeFetchError {
+  if (error.hop === 0 || error.host === undefined) return error;
+  const redactor = echoRedactor(sent);
+  if (!redactor.contains(error.host)) return error;
+  return new SafeFetchError(error.code, error.message, {
+    hop: error.hop,
+    phase: error.phase,
+    host: redactor.text(error.host),
+  });
+}
+
 const hostOf = (url: URL): string => url.hostname.replace(/^\[|\]$/g, '');
 
 /**
@@ -141,6 +197,8 @@ export async function safeFetch(
 ): Promise<Response> {
   let hop: Hop | undefined;
   let stopped: Deadline['stopped'] = () => undefined;
+  /** Every credential value sent on any hop, redacted from the response wherever it is echoed. */
+  const sent: string[] = [];
   // Everything, option parsing included, runs inside the try: a bad option or header never escapes unrewritten.
   try {
     const request = init ?? {};
@@ -159,9 +217,8 @@ export async function safeFetch(
     if (options.userAgent !== undefined && !baseHeaders.has('user-agent')) {
       baseHeaders.set('user-agent', options.userAgent);
     }
+    const body = requestBody(request.body);
 
-    /** Every credential value sent on any hop, redacted from the response wherever it is echoed. */
-    const sent: string[] = [];
     hop = checkUrl(input, options.privateHosts, 0);
     for (;;) {
       const current: Hop = hop;
@@ -176,15 +233,15 @@ export async function safeFetch(
         credentials.push(await fromCaller(() => provider(new URL(checked))));
       }
       sent.push(...credentials.map((c) => c.value));
-      const { target, headers } = attach(current.url, baseHeaders, credentials);
+      const { target, headers } = attach(current.url, baseHeaders, credentials, current.index);
       const response = await undiciFetch(target, {
         method,
         headers,
-        body: (request.body ?? undefined) as UndiciRequestInit['body'],
+        body,
         redirect: 'manual',
         signal: deadline.signal,
         dispatcher: dispatcherFor(current.mode, options.privateHosts, options.dnsResolver),
-        ...(isStreamBody(request.body) ? { duplex: 'half' as const } : {}),
+        ...(isStreamBody(body) ? { duplex: 'half' as const } : {}),
       });
       const location = response.headers.get('location');
       if (response.status < 300 || response.status >= 400 || !location) {
@@ -195,6 +252,8 @@ export async function safeFetch(
           values: sent,
           hop: current.index,
           stopped,
+          // Streaming without a timeout of the caller's: an error body is still read in bounded time.
+          errorBodyTimeoutMs: timeoutMs === undefined ? STRICT_TIMEOUT_MS : undefined,
         });
       }
 
@@ -222,11 +281,14 @@ export async function safeFetch(
     if (error instanceof CallerError) throw error.error;
     // Errors after the headers leave `finalizeResponse` rewritten already; anything here came before them.
     const reason = stopped();
-    throw rewriteError(
-      error,
-      hop?.index ?? 0,
-      hop ? hostOf(hop.url) : '',
-      reason && { reason, phase: 'connect' },
+    throw withoutEchoedHost(
+      rewriteError(
+        error,
+        hop?.index ?? 0,
+        hop ? hostOf(hop.url) : '',
+        reason && { reason, phase: 'connect' },
+      ),
+      sent,
     );
   }
 }

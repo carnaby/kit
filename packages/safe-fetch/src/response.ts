@@ -61,6 +61,8 @@ export interface FinalizeContext {
   values: readonly string[];
   hop: number;
   stopped: Deadline['stopped'];
+  /** `streaming` only: the longest an error body may take to read, when no timeout covers the request. */
+  errorBodyTimeoutMs?: number | undefined;
 }
 
 type Fail = (error: unknown) => SafeFetchError;
@@ -77,31 +79,54 @@ const SLACK_PER_VALUE_BYTE = 16;
 
 /**
  * The body up to `limit` bytes: past it `strict` fails with `too_large`, otherwise the rest is cut off and `cut`
- * says so.
+ * says so. When `deadline` fires first, the body is cancelled and the read fails with `timeout`.
  */
 async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   limit: number,
   strict: boolean,
   hop: number,
+  deadline?: AbortSignal,
 ): Promise<{ bytes: Buffer; cut: boolean }> {
   if (!body) return { bytes: Buffer.alloc(0), cut: false };
   const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (total + value.byteLength > limit) {
-      await reader.cancel().catch(() => undefined);
-      if (strict) throw tooLarge(hop);
-      chunks.push(value.subarray(0, limit - total));
-      return { bytes: Buffer.concat(chunks), cut: true };
+  // A cancelled reader ends a pending read as done; the deadline check below turns that into the timeout.
+  const onDeadline = () => {
+    reader.cancel().catch(() => undefined);
+  };
+  deadline?.addEventListener('abort', onDeadline, { once: true });
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (deadline?.aborted) throw rewriteError(null, hop, '', { reason: 'timeout', phase: 'response' });
+      if (done) break;
+      if (total + value.byteLength > limit) {
+        await reader.cancel().catch(() => undefined);
+        if (strict) throw tooLarge(hop);
+        chunks.push(value.subarray(0, limit - total));
+        return { bytes: Buffer.concat(chunks), cut: true };
+      }
+      chunks.push(value);
+      total += value.byteLength;
     }
-    chunks.push(value);
-    total += value.byteLength;
+    return { bytes: Buffer.concat(chunks), cut: false };
+  } finally {
+    deadline?.removeEventListener('abort', onDeadline);
   }
-  return { bytes: Buffer.concat(chunks), cut: false };
+}
+
+/**
+ * JSON with every number whose source text spells a value replaced: a digits-only value longer than a double holds
+ * (17 significant digits) would come out of `JSON.parse` rounded, and no longer match.
+ */
+function parseRedactingNumbers(text: string, redactor: EchoRedactor): unknown {
+  return JSON.parse(text, (_key, value: unknown, context?: { source?: string }) =>
+    typeof value === 'number' && context?.source !== undefined && redactor.contains(context.source)
+      ? REDACTED
+      : value,
+  );
 }
 
 /** A whole body with echoed values redacted; one with nothing echoed goes out byte for byte. */
@@ -111,7 +136,7 @@ function redactedBody(bytes: Buffer, redactor: EchoRedactor, contentType: string
   if (!redactor.contains(text)) return bytes;
   if (contentType.includes('json')) {
     try {
-      return JSON.stringify(redactor.json(JSON.parse(text)));
+      return JSON.stringify(redactor.json(parseRedactingNumbers(text, redactor)));
     } catch {
       // Not valid JSON: plain-text redaction below.
     }
@@ -138,10 +163,10 @@ async function truncatedErrorBody(
   limit: number,
   values: readonly string[],
   redactor: EchoRedactor,
-  context: { hop: number; contentType: string },
+  context: { hop: number; contentType: string; deadline: AbortSignal | undefined },
 ): Promise<Buffer | string> {
   const slack = SLACK_PER_VALUE_BYTE * Math.max(0, ...values.map((v) => Buffer.byteLength(v, 'utf8')));
-  const { bytes, cut } = await readCapped(body, limit + slack, false, context.hop);
+  const { bytes, cut } = await readCapped(body, limit + slack, false, context.hop, context.deadline);
   if (bytes.length <= limit) return redactedBody(bytes, redactor, context.contentType);
   const text = bytes.toString('utf8');
   if (!redactor.contains(text)) return bytes.subarray(0, limit);
@@ -219,6 +244,10 @@ export async function finalizeResponse(
     const truncated = await truncatedErrorBody(body, limit, context.values, redactor, {
       hop: context.hop,
       contentType,
+      deadline:
+        context.errorBodyTimeoutMs === undefined
+          ? undefined
+          : AbortSignal.timeout(context.errorBodyTimeoutMs),
     });
     return new Response(truncated, init);
   } catch (error) {

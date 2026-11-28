@@ -416,6 +416,53 @@ describe('limits, errors and echo redaction', () => {
     expect(text).toContain(R);
   });
 
+  it('redacts a digits-only value echoed as a JSON number too long for a double', async () => {
+    const value = '12345678901234567890';
+    const server = await startServer((req, res) => {
+      res.writeHead(req.url === '/fail' ? 500 : 200, { 'content-type': 'application/json' });
+      res.end(`{"echo":${value},"keep":1}`);
+    });
+    const credentials = [boundCredential(server.origin, value)];
+    for (const [limits, path] of [
+      ['strict', '/ok'],
+      ['streaming', '/fail'],
+    ] as const) {
+      const res = await safeFetch(`${server.origin}${path}`, undefined, {
+        privateHosts: LOCAL,
+        credentials,
+        limits,
+      });
+      const text = await res.text();
+      // A double keeps 17 significant digits: the parsed number must not leak them.
+      expect(text, limits).not.toContain(value.slice(0, 12));
+      expect(JSON.parse(text), limits).toEqual({ echo: R, keep: 1 });
+    }
+  });
+
+  it('bounds the read of a trickling error body in streaming mode when the caller set no timeout', async () => {
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    // The 10 s bound runs in 200 ms here; any other timeout stays as asked.
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) => realTimeout(ms === 10_000 ? 200 : ms));
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      const timer = setInterval(() => res.write('.'), 20);
+      res.on('close', () => clearInterval(timer));
+    });
+    const options = { privateHosts: LOCAL, limits: 'streaming' } as const;
+    const bounded = await failure(safeFetch(`${server.origin}/slow`, undefined, options));
+    expect(bounded).toMatchObject({ code: 'timeout', hop: 0, phase: 'response' });
+    expect(bounded.cause).toBeUndefined();
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([10_000]);
+
+    // A timeout the caller set is the only one.
+    timeout.mockClear();
+    const own = await failure(safeFetch(`${server.origin}/slow`, undefined, { ...options, timeoutMs: 300 }));
+    expect(own).toMatchObject({ code: 'timeout', hop: 0, phase: 'response' });
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([300]);
+  });
+
   it('redacts a value sent on an earlier hop of the same request', async () => {
     const value = 'first-hop-token-1';
     let port = 0;
