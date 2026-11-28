@@ -4,6 +4,7 @@
  */
 import { lookup as dnsLookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
+import { Agent, type Dispatcher } from 'undici';
 import { isMetadataAddress, isPrivateAddress } from './addresses.ts';
 import { SafeFetchError, type SafeFetchErrorCode } from './errors.ts';
 import type { PrivateHosts } from './private-hosts.ts';
@@ -137,4 +138,44 @@ export function guardedLookup(
       callback(null, first.address, first.family);
     });
   };
+}
+
+/** The agents of one DNS source: one per mode for each policy object, and one per mode for no policy at all. */
+interface AgentSlots {
+  byPolicy: WeakMap<PrivateHosts, Map<HopMode, Agent>>;
+  withoutPolicy: Map<HopMode, Agent>;
+}
+
+const newSlots = (): AgentSlots => ({ byPolicy: new WeakMap(), withoutPolicy: new Map() });
+
+const systemSlots = newSlots();
+/** One set of slots per injected resolver (tests), so a fake DNS answer never reaches an agent of the real one. */
+const resolverSlots = new WeakMap<DnsResolver, AgentSlots>();
+
+/**
+ * The agent for one hop: it connects through `guardedLookup` with exactly this mode, policy and resolver. Agents are
+ * kept per policy object, so two policies in one process never share a connection or a lookup, and a policy that is
+ * no longer referenced takes its agents with it.
+ */
+export function dispatcherFor(
+  mode: HopMode,
+  privateHosts: PrivateHosts | null,
+  resolve?: DnsResolver,
+): Dispatcher {
+  let slots = systemSlots;
+  if (resolve) {
+    slots = resolverSlots.get(resolve) ?? newSlots();
+    resolverSlots.set(resolve, slots);
+  }
+  let modes = slots.withoutPolicy;
+  if (privateHosts) {
+    modes = slots.byPolicy.get(privateHosts) ?? new Map();
+    slots.byPolicy.set(privateHosts, modes);
+  }
+  let agent = modes.get(mode);
+  if (!agent) {
+    agent = new Agent({ connect: { lookup: guardedLookup(mode, privateHosts, resolve) } });
+    modes.set(mode, agent);
+  }
+  return agent;
 }
