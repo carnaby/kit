@@ -3,7 +3,8 @@
 #
 # The first release of a new package is manual: a trusted publisher can be configured for a package only after it
 # exists on npm. Run `pnpm changeset version`, commit, `pnpm build`, then `pnpm changeset publish` (a plain `npm publish`
-# would ship `workspace:^` dependencies). Then add the trusted publisher in the package's npm settings.
+# would ship `workspace:^` dependencies). That run has no provenance: npm signs provenance only in CI, where this
+# workflow turns it on with NPM_CONFIG_PROVENANCE. Then add the trusted publisher in the package's npm settings.
 # The repository setting "Allow GitHub Actions to create and approve pull requests" must be on for the version PR.
 
 name: Release
@@ -30,6 +31,9 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
       - run: pnpm build
       - uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
