@@ -127,11 +127,12 @@ describe('ports', () => {
     expect(hosts.listsHost('xn--bcher-kva.lan', 443)).toBe(true);
   });
 
-  it('lets a name lead only into LAN ranges, loopback only through an address entry', () => {
+  it('opens loopback for a listed name only through an address entry that covers it', () => {
     const hosts = parsePrivateHosts('box.lan, 127.0.0.1')!;
     expect(hosts.allowsAddress('box.lan', '192.168.1.5')).toBe(true);
-    expect(hosts.allowsAddress('box.lan', '127.0.0.1')).toBe(false);
+    expect(hosts.allowsAddress('box.lan', '127.0.0.1')).toBe(true);
     expect(hosts.allowsAddress('127.0.0.1', '127.0.0.1')).toBe(true);
+    expect(parsePrivateHosts('box.lan')!.allowsAddress('box.lan', '127.0.0.1')).toBe(false);
   });
 
   it('never throws on a zone id or brackets, and never lists them', () => {

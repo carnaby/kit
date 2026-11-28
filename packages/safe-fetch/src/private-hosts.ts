@@ -265,11 +265,9 @@ export function parsePrivateHosts(
   const allowsAddress = (host: string, rawIp: string): boolean => {
     const ip = canonicalIp(rawIp);
     if (!ip || NEVER.has(ip)) return false;
-    // A listed name leads only into the LAN ranges, even where an address entry covers more: what it resolves to is
-    // not under the operator's control, unlike an address written out.
     if (METADATA_ADDRESSES.has(ip)) return exact.has(ip);
-    if (nameListed(host)) return LAN.has(ip);
-    return ranges.has(ip);
+    if (ranges.has(ip)) return true;
+    return nameListed(host) && LAN.has(ip);
   };
 
   return {
