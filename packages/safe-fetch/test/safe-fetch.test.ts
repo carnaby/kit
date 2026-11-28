@@ -302,6 +302,12 @@ describe('credential attachment and redirects', () => {
   it('keeps SSRF, binding and redirect protections in streaming mode', async () => {
     const thief = await startServer();
     const origin = await startServer((req, res) => {
+      // A streamed 2xx body has no cap and no redaction; an error body is capped at 64 kB and redacted.
+      if (req.url === '/ok' || req.url === '/fail') {
+        res.writeHead(req.url === '/ok' ? 200 : 500, { 'content-type': 'text/plain' });
+        res.end(`tok-stream-1 ${'a'.repeat(req.url === '/ok' ? 6 * 1024 * 1024 : 100 * 1024)}`);
+        return;
+      }
       res.writeHead(req.url === '/post' ? 307 : 302, {
         location: req.url === '/post' ? '/elsewhere' : `${thief.origin}/collect`,
       });
@@ -309,6 +315,12 @@ describe('credential attachment and redirects', () => {
     });
     const { provider } = boundCredential(origin.origin, 'tok-stream-1');
     const streaming = createSafeFetch({ privateHosts: LOCAL, credentials: [provider], limits: 'streaming' });
+    const ok = await (await streaming(`${origin.origin}/ok`)).text();
+    expect(ok.startsWith('tok-stream-1 aaa')).toBe(true);
+    expect(ok).toHaveLength(13 + 6 * 1024 * 1024);
+    const failed = await (await streaming(`${origin.origin}/fail`)).text();
+    expect(failed.startsWith('[REDACTED] aaa')).toBe(true);
+    expect(failed).toHaveLength(64 * 1024 - 'tok-stream-1'.length + '[REDACTED]'.length);
     await expect(streaming(`${origin.origin}/x`)).rejects.toBeInstanceOf(TestBindingError);
     expect(thief.requests).toHaveLength(0);
     await expect(streaming(`${origin.origin}/post`, { method: 'POST', body: '{}' })).rejects.toMatchObject({

@@ -1,0 +1,757 @@
+import { randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { gzipSync } from 'node:zlib';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  type CredentialProvider,
+  createSafeFetch,
+  parsePrivateHosts,
+  SafeFetchError,
+  type SecretPlacement,
+  safeFetch,
+} from '../src/index.ts';
+import { startServer as start, type TestServer } from './helpers.ts';
+
+/** Servers on 127.0.0.1 are reached through an address entry: mode `lan` for `http://127.0.0.1:<port>`. */
+const LOCAL = parsePrivateHosts('127.0.0.1')!;
+const R = '[REDACTED]';
+
+const servers: TestServer[] = [];
+
+async function startServer(...args: Parameters<typeof start>): Promise<TestServer> {
+  const server = await start(...args);
+  servers.push(server);
+  return server;
+}
+
+/** Every rejection nobody handled while this file ran: a stream or a timer that failed on its own. */
+const unhandled: unknown[] = [];
+const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+beforeAll(() => {
+  process.on('unhandledRejection', onUnhandled);
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(servers.splice(0).map((s) => s.close()));
+  // Give a late rejection a chance to surface before it is checked.
+  await new Promise((done) => setTimeout(done, 20));
+  expect(unhandled.splice(0)).toEqual([]);
+});
+
+afterAll(() => {
+  process.off('unhandledRejection', onUnhandled);
+});
+
+/** A provider for one origin, like a vault binding: any other origin is refused. */
+function boundCredential(
+  origin: string,
+  value: string,
+  placement: SecretPlacement = 'bearer',
+  paramName: string | null = null,
+): CredentialProvider {
+  return async (url) => {
+    if (url.origin !== origin) throw new Error('Credential is bound to another address');
+    return { placement, paramName, value };
+  };
+}
+
+async function failure(pending: Promise<unknown>): Promise<SafeFetchError> {
+  try {
+    await pending;
+  } catch (error) {
+    return error as SafeFetchError;
+  }
+  throw new Error('expected the request to fail');
+}
+
+/** Everything an error carries that a log could print. */
+const printed = (error: Error): string =>
+  JSON.stringify({ ...error, m: error.message, s: error.stack, c: String(error.cause) });
+
+/**
+ * A server whose `/slow-body` sends the headers and a first chunk, then nothing until the test ends; `sent`
+ * resolves once that chunk has gone out.
+ */
+async function slowBodyServer(): Promise<{ server: TestServer; sent: () => Promise<void> }> {
+  let markSent: () => void = () => undefined;
+  let sent = new Promise<void>((done) => {
+    markSent = done;
+  });
+  const server = await startServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.write('first chunk ', () => markSent());
+  });
+  return {
+    server,
+    sent: async () => {
+      await sent;
+      sent = new Promise<void>((done) => {
+        markSent = done;
+      });
+    },
+  };
+}
+
+describe('limits, errors and echo redaction', () => {
+  it('caps strict responses at 5 MB even when the caller asks for more', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(Buffer.alloc(6 * 1024 * 1024, 97));
+    });
+    const error = await failure(
+      safeFetch(`${server.origin}/big`, undefined, { privateHosts: LOCAL, maxBytes: 10 * 1024 * 1024 }),
+    );
+    expect(error).toBeInstanceOf(SafeFetchError);
+    expect(error).toMatchObject({ code: 'too_large', hop: 0, phase: 'response' });
+    expect(error.cause).toBeUndefined();
+  });
+
+  it('keeps the caps when an option is NaN, infinite, negative or huge, and rewrites option errors', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/late') {
+        setTimeout(() => {
+          res.writeHead(200);
+          res.end('late');
+        }, 50);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(Buffer.alloc(6 * 1024 * 1024, 97));
+    });
+    for (const maxBytes of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        safeFetch(`${server.origin}/big`, undefined, { privateHosts: LOCAL, maxBytes }),
+        String(maxBytes),
+      ).rejects.toMatchObject({ code: 'too_large' });
+    }
+    const negative = await failure(
+      safeFetch(`${server.origin}/late`, undefined, { privateHosts: LOCAL, timeoutMs: -5 }),
+    );
+    expect(negative).toBeInstanceOf(SafeFetchError);
+    expect(negative.code).toBe('timeout');
+    // A timer above 2^31-1 ms would fire after 1 ms in Node; the clamp keeps it a long timeout.
+    const huge = await safeFetch(`${server.origin}/late`, undefined, {
+      privateHosts: LOCAL,
+      limits: 'streaming',
+      timeoutMs: 1e12,
+    });
+    expect(await huge.text()).toBe('late');
+    const nan = await safeFetch(`${server.origin}/late`, undefined, {
+      privateHosts: LOCAL,
+      timeoutMs: Number.NaN,
+    });
+    expect(await nan.text()).toBe('late');
+    const badHeader = await failure(
+      safeFetch(`${server.origin}/late`, { headers: { 'x-bad': 'secret\nvalue' } }, { privateHosts: LOCAL }),
+    );
+    expect(badHeader).toBeInstanceOf(SafeFetchError);
+    expect(badHeader.code).toBe('failed');
+    expect(badHeader.message).not.toContain('secret');
+    expect(badHeader.cause).toBeUndefined();
+  });
+
+  it('caps maxRedirects at 3 and limits at 5 MB / 10 s even when asked for more', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/big') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(6 * 1024 * 1024) });
+        res.end(Buffer.alloc(6 * 1024 * 1024, 97));
+        return;
+      }
+      if (req.url === '/ok') {
+        res.end('ok');
+        return;
+      }
+      res.writeHead(302, { location: `/r${Number(req.url?.slice(2) ?? 0) + 1}` });
+      res.end();
+    });
+    const redirects = await failure(
+      safeFetch(`${server.origin}/r0`, undefined, { privateHosts: LOCAL, maxRedirects: 10 }),
+    );
+    expect(redirects).toMatchObject({ code: 'too_many_redirects', hop: 3, phase: 'response' });
+    expect(server.requests.map((r) => r.url)).toEqual(['/r0', '/r1', '/r2', '/r3']);
+
+    // A declared length above the cap is refused before the body is read.
+    await expect(
+      safeFetch(`${server.origin}/big`, undefined, { privateHosts: LOCAL, maxBytes: 64 * 1024 * 1024 }),
+    ).rejects.toMatchObject({ code: 'too_large', phase: 'response' });
+
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    await (
+      await safeFetch(`${server.origin}/ok`, undefined, { privateHosts: LOCAL, timeoutMs: 60_000 })
+    ).text();
+    await (await safeFetch(`${server.origin}/ok`, undefined, { privateHosts: LOCAL })).text();
+    await (
+      await safeFetch(`${server.origin}/ok`, undefined, { privateHosts: LOCAL, timeoutMs: 2_500 })
+    ).text();
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([10_000, 10_000, 2_500]);
+    // Streaming has no timeout of its own; one the caller asks for is kept.
+    timeout.mockClear();
+    await (
+      await safeFetch(`${server.origin}/ok`, undefined, { privateHosts: LOCAL, limits: 'streaming' })
+    ).text();
+    await (
+      await safeFetch(`${server.origin}/ok`, undefined, {
+        privateHosts: LOCAL,
+        limits: 'streaming',
+        timeoutMs: 60_000,
+      })
+    ).text();
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([60_000]);
+  });
+
+  it('caps a chunked strict response without content-length while reading it', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write(Buffer.alloc(1024, 97));
+      res.end(Buffer.alloc(1024, 98));
+    });
+    await expect(
+      safeFetch(`${server.origin}/chunked`, undefined, { privateHosts: LOCAL, maxBytes: 1500 }),
+    ).rejects.toMatchObject({ code: 'too_large' });
+    const fits = await safeFetch(`${server.origin}/chunked`, undefined, {
+      privateHosts: LOCAL,
+      maxBytes: 4096,
+    });
+    expect((await fits.text()).length).toBe(2048);
+  });
+
+  it('returns a strict binary body byte for byte', async () => {
+    const binary = randomBytes(4096);
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(binary);
+    });
+    const response = await safeFetch(`${server.origin}/bin`, undefined, {
+      privateHosts: LOCAL,
+      credentials: [boundCredential(server.origin, 'unrelated-token-value')],
+    });
+    expect(Buffer.from(await response.arrayBuffer()).equals(binary)).toBe(true);
+  });
+
+  it('times out with a message that names neither URL nor secret', async () => {
+    const server = await startServer(() => undefined);
+    const error = await failure(
+      safeFetch(`${server.origin}/slow?q=1`, undefined, {
+        privateHosts: LOCAL,
+        credentials: [boundCredential(server.origin, 'tok-timeout-1', 'query', 'key')],
+        timeoutMs: 100,
+      }),
+    );
+    expect(error).toBeInstanceOf(SafeFetchError);
+    expect(error).toMatchObject({ code: 'timeout', hop: 0, phase: 'connect' });
+    expect(error.message).toBe('Request timed out');
+    expect(error.cause).toBeUndefined();
+    expect(printed(error)).not.toContain('tok-timeout-1');
+    expect(printed(error)).not.toContain('/slow');
+  });
+
+  it('reports a caller abort as aborted without a cause', async () => {
+    const server = await startServer(() => undefined);
+    const controller = new AbortController();
+    const pending = failure(
+      safeFetch(`${server.origin}/slow`, { signal: controller.signal }, { privateHosts: LOCAL }),
+    );
+    setTimeout(() => controller.abort(), 50);
+    const error = await pending;
+    expect(error).toBeInstanceOf(SafeFetchError);
+    expect(error).toMatchObject({ code: 'aborted', hop: 0, phase: 'connect' });
+    expect(error.message).toBe('Request aborted');
+    expect(error.cause).toBeUndefined();
+  });
+
+  it('reports a caller abort as aborted whatever reason it carries, and an aborted signal before the start', async () => {
+    const server = await startServer(() => undefined);
+    const controller = new AbortController();
+    const pending = failure(
+      safeFetch(`${server.origin}/slow`, { signal: controller.signal }, { privateHosts: LOCAL }),
+    );
+    setTimeout(() => controller.abort(new Error('reason with secret-reason-1')), 50);
+    const error = await pending;
+    expect(error).toMatchObject({ code: 'aborted', hop: 0 });
+    expect(printed(error)).not.toContain('secret-reason-1');
+    // A caller's own timeout signal is still the caller's abort, not ours.
+    const own = await failure(
+      safeFetch(`${server.origin}/slow`, { signal: AbortSignal.timeout(30) }, { privateHosts: LOCAL }),
+    );
+    expect(own.code).toBe('aborted');
+    const before = await failure(
+      safeFetch(`${server.origin}/slow`, { signal: AbortSignal.abort() }, { privateHosts: LOCAL }),
+    );
+    expect(before).toMatchObject({ code: 'aborted', hop: 0 });
+  });
+
+  it.each(['strict', 'streaming'] as const)(
+    'maps a caller abort during the body to aborted (%s)',
+    async (limits) => {
+      const { server, sent } = await slowBodyServer();
+      const ac = new AbortController();
+      const options = { privateHosts: LOCAL, limits };
+      let error: SafeFetchError;
+      if (limits === 'strict') {
+        const pending = failure(safeFetch(`${server.origin}/slow-body`, { signal: ac.signal }, options));
+        await sent();
+        // The chunk is out; give the client a moment to take the headers, so the abort hits the body.
+        await new Promise((done) => setTimeout(done, 100));
+        ac.abort();
+        error = await pending;
+      } else {
+        const res = await safeFetch(`${server.origin}/slow-body`, { signal: ac.signal }, options);
+        const reader = res.body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe('first chunk ');
+        const next = failure(reader.read());
+        ac.abort();
+        error = await next;
+      }
+      expect(error).toBeInstanceOf(SafeFetchError);
+      expect(error).toMatchObject({ code: 'aborted', hop: 0, phase: 'response' });
+      expect(error.cause).toBeUndefined();
+    },
+  );
+
+  it.each(['strict', 'streaming'] as const)(
+    'maps our timeout during the body to timeout (%s)',
+    async (limits) => {
+      const { server } = await slowBodyServer();
+      const options = { privateHosts: LOCAL, limits, timeoutMs: 150 };
+      let error: SafeFetchError;
+      if (limits === 'strict') {
+        error = await failure(safeFetch(`${server.origin}/slow-body`, undefined, options));
+      } else {
+        const res = await safeFetch(`${server.origin}/slow-body`, undefined, options);
+        error = await failure(res.text());
+      }
+      expect(error).toBeInstanceOf(SafeFetchError);
+      expect(error).toMatchObject({ code: 'timeout', hop: 0, phase: 'response' });
+      expect(error.cause).toBeUndefined();
+    },
+  );
+
+  it('leaves no unhandled rejection when a streamed body is aborted before anyone reads it', async () => {
+    const { server } = await slowBodyServer();
+    const ac = new AbortController();
+    const res = await safeFetch(
+      `${server.origin}/slow-body`,
+      { signal: ac.signal },
+      { privateHosts: LOCAL, limits: 'streaming' },
+    );
+    ac.abort();
+    await new Promise((done) => setTimeout(done, 50));
+    // Read late: the error is still ours.
+    await expect(res.text()).rejects.toMatchObject({ code: 'aborted', phase: 'response' });
+  });
+
+  it('maps a connection lost while streaming a body to connection_lost', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('part ', () => res.socket?.destroy());
+    });
+    const res = await safeFetch(`${server.origin}/cut`, undefined, {
+      privateHosts: LOCAL,
+      limits: 'streaming',
+    });
+    const error = await failure(res.text());
+    expect(error).toBeInstanceOf(SafeFetchError);
+    expect(error).toMatchObject({ code: 'connection_lost', hop: 0, phase: 'response' });
+    expect(error.cause).toBeUndefined();
+  });
+
+  it('keeps a Location carrying our secret out of the error', async () => {
+    const TOKEN = 'loc-secret-Value-123';
+    const queryToken = (origin: string) => boundCredential(origin, TOKEN, 'query', 'token');
+    let port = 0;
+    const server = await startServer((req, res) => {
+      const locations: Record<string, string> = {
+        '/query': `http://127.0.0.1:${port}/x?token=${TOKEN}`,
+        '/path': `http://127.0.0.1:${port}/${TOKEN}/x`,
+        '/elsewhere': `http://127.0.0.2:${port}/${TOKEN}?token=${TOKEN}`,
+        '/bad': `http://[${TOKEN}/x`,
+      };
+      res.writeHead(302, { location: locations[req.url?.split('?')[0] ?? ''] ?? '/query' });
+      res.end();
+    });
+    port = Number(new URL(server.origin).port);
+    const credentials = [queryToken(server.origin)];
+    const cases: Array<[string, RequestInit | undefined, string]> = [
+      ['/query', { method: 'POST', body: '{}' }, 'redirect_rejected'],
+      ['/path', { method: 'POST', body: '{}' }, 'redirect_rejected'],
+      ['/elsewhere', undefined, 'blocked_address'],
+      ['/bad', undefined, 'redirect_rejected'],
+      ['/path', undefined, 'too_many_redirects'],
+    ];
+    for (const [path, init, code] of cases) {
+      const err = await failure(
+        safeFetch(`${server.origin}${path}`, init, { privateHosts: LOCAL, credentials }),
+      );
+      expect(err, path).toBeInstanceOf(SafeFetchError);
+      expect(err.code, path).toBe(code);
+      expect(printed(err), path).not.toContain(TOKEN);
+    }
+  });
+
+  it('redacts an echoed secret in JSON fields, text and headers (raw, URL-encoded, escaped, base64)', async () => {
+    const value = 'Echo/Tok+en=42';
+    const basic = Buffer.from(`user:${value}`).toString('base64');
+    const server = await startServer((req, res) => {
+      if (req.url === '/json') {
+        res.writeHead(200, { 'content-type': 'application/json', 'x-echo': value });
+        res.end(JSON.stringify({ raw: value, url: encodeURIComponent(value), keep: 'ok' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`raw=${value} escaped=${value.replace('/', '\\/')} basic=${basic}`);
+    });
+    const credentials = [boundCredential(server.origin, value)];
+    const json = await safeFetch(`${server.origin}/json`, undefined, { privateHosts: LOCAL, credentials });
+    expect(await json.json()).toEqual({ raw: R, url: R, keep: 'ok' });
+    expect(json.headers.get('x-echo')).toBe(R);
+    const text = await (
+      await safeFetch(`${server.origin}/text`, undefined, { privateHosts: LOCAL, credentials })
+    ).text();
+    for (const form of [value, encodeURIComponent(value), basic]) {
+      expect(text).not.toContain(form);
+    }
+    expect(text).toContain(R);
+  });
+
+  it('redacts a value sent on an earlier hop of the same request', async () => {
+    const value = 'first-hop-token-1';
+    let port = 0;
+    const second = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain', 'x-echo': value });
+      res.end(`echo ${value}`);
+    });
+    const first = await startServer((_req, res) => {
+      res.writeHead(302, { location: `http://127.0.0.1:${port}/next` });
+      res.end();
+    });
+    port = Number(new URL(second.origin).port);
+    // Sent only to the first origin; the second one echoes it anyway.
+    const provider: CredentialProvider = async (url) =>
+      url.origin === first.origin
+        ? { placement: 'bearer', paramName: null, value }
+        : { placement: 'header', paramName: 'x-other', value: 'other-value' };
+    const res = await safeFetch(`${first.origin}/start`, undefined, {
+      privateHosts: LOCAL,
+      credentials: [provider],
+    });
+    expect(res.headers.get('x-echo')).toBe(R);
+    expect(await res.text()).toBe(`echo ${R}`);
+  });
+
+  it('redacts an echoed secret in the status text', async () => {
+    const value = 'Status/Echo+tok=7';
+    const server = await startServer((_req, res) => {
+      res.writeHead(401, `bad token ${value}`, { 'content-type': 'text/plain' });
+      res.end('denied');
+    });
+    const credentials = [boundCredential(server.origin, value)];
+    for (const limits of ['strict', 'streaming'] as const) {
+      const response = await safeFetch(`${server.origin}/x`, undefined, {
+        privateHosts: LOCAL,
+        credentials,
+        limits,
+      });
+      expect(response.status, limits).toBe(401);
+      expect(response.statusText, limits).toBe(`bad token ${R}`);
+      expect(await response.text(), limits).toBe('denied');
+    }
+  });
+
+  it('returns a strict JSON body byte for byte when nothing was echoed', async () => {
+    const raw = '{ "id": 12345678901234567890123, "price": 1.50,\n  "keep": "ok" }';
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(raw);
+    });
+    const credentials = [boundCredential(server.origin, 'unrelated-token-value')];
+    const response = await safeFetch(`${server.origin}/x`, undefined, { privateHosts: LOCAL, credentials });
+    expect(await response.text()).toBe(raw);
+  });
+
+  it('redacts a value with a quote and a backslash in a response, also in broken JSON', async () => {
+    const value = 'ab"cd\\ef-token-123';
+    const escaped = JSON.stringify(value).slice(1, -1);
+    const server = await startServer((req, res) => {
+      if (req.url === '/broken-json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(`{"echo":"${escaped}","truncated`);
+        return;
+      }
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      res.end(`invalid key "${escaped}" (escaped) or ${value} (raw)`);
+    });
+    const credentials = [boundCredential(server.origin, value, 'header', 'x-key')];
+    const broken = await (
+      await safeFetch(`${server.origin}/broken-json`, undefined, { privateHosts: LOCAL, credentials })
+    ).text();
+    expect(broken).toBe(`{"echo":"${R}","truncated`);
+    const text = await (
+      await safeFetch(`${server.origin}/text`, undefined, { privateHosts: LOCAL, credentials })
+    ).text();
+    expect(text).toBe(`invalid key "${R}" (escaped) or ${R} (raw)`);
+    const streamed = await (
+      await safeFetch(`${server.origin}/text`, undefined, {
+        privateHosts: LOCAL,
+        credentials,
+        limits: 'streaming',
+      })
+    ).text();
+    expect(streamed).toBe(`invalid key "${R}" (escaped) or ${R} (raw)`);
+  });
+
+  it('returns a global Response without url and with redacted headers in streaming 2xx', async () => {
+    const value = 'q+uery/secret=99';
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-echo': `key=${value}`, 'x-plain': 'ok' });
+      res.end('data: hello\n\n');
+    });
+    const credentials = [boundCredential(server.origin, value, 'query', 'api_key')];
+    for (const limits of ['streaming', 'strict'] as const) {
+      const response = await safeFetch(`${server.origin}/v1/stream?x=1`, undefined, {
+        privateHosts: LOCAL,
+        credentials,
+        limits,
+      });
+      expect(response, limits).toBeInstanceOf(Response);
+      expect(response.url, limits).toBe('');
+      expect(response.headers.get('x-echo'), limits).toBe(`key=${R}`);
+      expect(response.headers.get('x-plain'), limits).toBe('ok');
+      expect(await response.text(), limits).toBe('data: hello\n\n');
+    }
+    expect(server.requests.map((r) => r.url)).toEqual([
+      `/v1/stream?x=1&api_key=${encodeURIComponent(value)}`,
+      `/v1/stream?x=1&api_key=${encodeURIComponent(value)}`,
+    ]);
+  });
+
+  it('drops content-length, content-encoding and transfer-encoding from the response', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/gzip') {
+        // A decoded body must not keep the encoding of the one on the wire.
+        const body = gzipSync('plain text');
+        res.writeHead(200, {
+          'content-type': 'text/plain',
+          'content-encoding': 'gzip',
+          'content-length': body.length,
+        });
+        res.end(body);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '5' });
+      res.end('hello');
+    });
+    for (const limits of ['strict', 'streaming'] as const) {
+      for (const path of ['/gzip', '/plain']) {
+        const response = await safeFetch(`${server.origin}${path}`, undefined, {
+          privateHosts: LOCAL,
+          limits,
+        });
+        expect(response.headers.get('content-encoding'), `${limits} ${path}`).toBeNull();
+        expect(response.headers.get('transfer-encoding'), `${limits} ${path}`).toBeNull();
+        expect(response.headers.get('content-length'), `${limits} ${path}`).toBeNull();
+        expect(response.headers.get('content-type'), `${limits} ${path}`).toBe('text/plain');
+        expect(await response.text(), `${limits} ${path}`).toBe(path === '/gzip' ? 'plain text' : 'hello');
+      }
+    }
+  });
+
+  it('keeps every Set-Cookie header separate', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/plain',
+        'set-cookie': ['a=1; Path=/', 'b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT'],
+      });
+      res.end('ok');
+    });
+    for (const limits of ['streaming', 'strict'] as const) {
+      const response = await safeFetch(`${server.origin}/c`, undefined, { privateHosts: LOCAL, limits });
+      expect(response.headers.getSetCookie(), limits).toEqual([
+        'a=1; Path=/',
+        'b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT',
+      ]);
+      await response.text();
+    }
+  });
+
+  it('streams 2xx bodies untouched in streaming mode but still redacts error bodies', async () => {
+    const binary = randomBytes(2048);
+    const value = 'stream-secret-77';
+    const server = await startServer((req, res) => {
+      if (req.url === '/ok') {
+        res.writeHead(200, { 'content-type': 'audio/mpeg' });
+        res.end(binary);
+        return;
+      }
+      if (req.url === '/echo') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(`ok ${value}`);
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(`boom ${value}`);
+    });
+    const guardedFetch = createSafeFetch({
+      privateHosts: LOCAL,
+      credentials: [boundCredential(server.origin, value)],
+      limits: 'streaming',
+    });
+    const ok = await guardedFetch(`${server.origin}/ok`);
+    expect(Buffer.from(await ok.arrayBuffer()).equals(binary)).toBe(true);
+    // A streamed 2xx body is not redacted: the caller asked for the stream as it is.
+    expect(await (await guardedFetch(`${server.origin}/echo`)).text()).toBe(`ok ${value}`);
+    const failed = await guardedFetch(`${server.origin}/fail`, { method: 'GET' });
+    expect(failed.status).toBe(500);
+    expect(await failed.text()).toBe(`boom ${R}`);
+  });
+
+  it('lets a streamed 2xx body be read with a BYOB reader, like a fetch body', async () => {
+    const binary = randomBytes(3000);
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.write(binary.subarray(0, 1000), () => res.end(binary.subarray(1000)));
+    });
+    const res = await safeFetch(`${server.origin}/bin`, undefined, {
+      privateHosts: LOCAL,
+      limits: 'streaming',
+    });
+    const reader = res.body!.getReader({ mode: 'byob' });
+    const parts: Buffer[] = [];
+    for (;;) {
+      const { done, value } = await reader.read(new Uint8Array(512));
+      if (done) break;
+      parts.push(Buffer.from(value));
+    }
+    expect(Buffer.concat(parts).equals(binary)).toBe(true);
+  });
+
+  it('streams a 2xx body above 5 MB in streaming mode and truncates a large error body to 64 kB', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/big') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(Buffer.alloc(6 * 1024 * 1024, 1));
+        return;
+      }
+      res.writeHead(502, { 'content-type': 'text/plain', 'content-length': String(200 * 1024) });
+      res.end(Buffer.alloc(200 * 1024, 97));
+    });
+    const streaming = createSafeFetch({ privateHosts: LOCAL, limits: 'streaming', maxBytes: 1024 });
+    expect((await (await streaming(`${server.origin}/big`)).arrayBuffer()).byteLength).toBe(6 * 1024 * 1024);
+    expect((await (await streaming(`${server.origin}/err`)).text()).length).toBe(64 * 1024);
+  });
+});
+
+describe('small documents', () => {
+  it('holds a response to the byte limit the caller sets', async () => {
+    const server = await startServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/large') return res.end(JSON.stringify({ pad: 'x'.repeat(20_000) }));
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const options = { privateHosts: LOCAL, maxBytes: 16 * 1024 };
+    expect(await (await safeFetch(`${server.origin}/ok`, undefined, options)).json()).toEqual({ ok: true });
+    await expect(safeFetch(`${server.origin}/large`, undefined, options)).rejects.toMatchObject({
+      code: 'too_large',
+    });
+    // Without it, the default applies.
+    const large = await safeFetch(`${server.origin}/large`, undefined, { privateHosts: LOCAL });
+    expect(((await large.json()) as { pad: string }).pad).toHaveLength(20_000);
+  });
+});
+
+describe('fetching from a listed address for real', () => {
+  // One policy object for the whole block: agents are kept per policy object.
+  const local = parsePrivateHosts('127.0.0.1')!;
+  let server: ReturnType<typeof createServer>;
+  let port = 0;
+  let base = '';
+
+  beforeAll(async () => {
+    server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const redirect = (to: string) => {
+        res.writeHead(302, { location: to });
+        res.end();
+      };
+      if (req.url === '/data') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('[{"a":1}]');
+      } else if (req.url === '/feed') {
+        res.writeHead(200, { 'content-type': 'application/rss+xml' });
+        res.end('<rss/>');
+      } else if (req.url === '/to-data') redirect('/data');
+      else if (req.url === '/to-other') redirect(`http://127.0.0.2:${port}/data`);
+      else if (req.url === '/to-metadata') redirect('http://169.254.169.254/latest/meta-data/');
+      else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    port = (server.address() as AddressInfo).port;
+    base = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  });
+
+  it('loads JSON and text over http:// from a listed address, following redirects on it', async () => {
+    expect(await (await safeFetch(`${base}/data`, undefined, { privateHosts: local })).json()).toEqual([
+      { a: 1 },
+    ]);
+    expect(await (await safeFetch(`${base}/to-data`, undefined, { privateHosts: local })).json()).toEqual([
+      { a: 1 },
+    ]);
+    expect(await (await safeFetch(`${base}/feed`, undefined, { privateHosts: local })).text()).toBe('<rss/>');
+  });
+
+  it('stops a redirect to an address the list does not cover', async () => {
+    await expect(safeFetch(`${base}/to-other`, undefined, { privateHosts: local })).rejects.toMatchObject({
+      code: 'blocked_address',
+      hop: 1,
+      phase: 'url',
+      host: '127.0.0.2',
+    });
+    await expect(safeFetch(`${base}/to-metadata`, undefined, { privateHosts: local })).rejects.toMatchObject({
+      code: 'blocked_address',
+      hop: 1,
+      phase: 'url',
+      host: '169.254.169.254',
+    });
+  });
+
+  it('posts to a listed address and never follows its redirects, wherever they point', async () => {
+    const post = { method: 'POST', body: '{"q":1}', headers: { 'content-type': 'application/json' } };
+    expect(await (await safeFetch(`${base}/data`, post, { privateHosts: local })).json()).toEqual([{ a: 1 }]);
+    for (const path of ['/to-data', '/to-other', '/to-metadata']) {
+      await expect(safeFetch(`${base}${path}`, post, { privateHosts: local }), path).rejects.toMatchObject({
+        code: 'redirect_rejected',
+        hop: 0,
+      });
+    }
+    await expect(safeFetch(`${base}/data`, post, { privateHosts: null })).rejects.toMatchObject({
+      code: 'plain_http_not_allowed',
+    });
+  });
+
+  it('checks the addresses of a name inside the socket lookup of the lan agent', async () => {
+    await expect(
+      safeFetch(`http://localhost:${port}/data`, undefined, { privateHosts: parsePrivateHosts('10.0.0.1')! }),
+    ).rejects.toMatchObject({ code: 'blocked_address', phase: 'dns', host: 'localhost' });
+    const loopback = parsePrivateHosts('127.0.0.1, ::1')!;
+    const res = await safeFetch(`http://localhost:${port}/data`, undefined, { privateHosts: loopback });
+    expect(await res.json()).toEqual([{ a: 1 }]);
+  });
+
+  it('stays strict for every caller that does not pass the list', async () => {
+    await expect(safeFetch(`${base}/data`, undefined, { privateHosts: null })).rejects.toMatchObject({
+      code: 'plain_http_not_allowed',
+    });
+    await expect(
+      safeFetch(`${base}/feed`, undefined, { privateHosts: null, limits: 'streaming' }),
+    ).rejects.toMatchObject({ code: 'plain_http_not_allowed' });
+  });
+});

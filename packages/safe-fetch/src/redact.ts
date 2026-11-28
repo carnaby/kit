@@ -111,16 +111,23 @@ function scrub(m: Matcher, s: string): string {
   return contains(m, partial) ? REDACTED : partial;
 }
 
-/** An echoed value is replaced literally, URL-encoded, JSON-escaped and as base64; empty values are ignored. */
-export function redactEcho(text: string, values: readonly string[]): string {
-  const usable = values.filter((v) => v.length > 0);
-  return usable.length === 0 ? text : scrub(matcher(usable), text);
+/**
+ * The redaction for one set of sent values, built once and used for every string of one response (headers, status
+ * text, body). Empty values are ignored; without any value nothing is changed.
+ */
+export interface EchoRedactor {
+  /** Whether a string carries any spelling of a value. */
+  contains(text: string): boolean;
+  text(text: string): string;
+  /** Parsed JSON: keys, strings, and numbers that spell a digits-only value. */
+  json(value: unknown): unknown;
 }
 
-/** Replaces echoed values in parsed JSON: keys, strings, and numbers that spell a digits-only value. */
-export function redactEchoJson(value: unknown, values: readonly string[]): unknown {
+const NO_VALUES: EchoRedactor = { contains: () => false, text: (t) => t, json: (v) => v };
+
+export function echoRedactor(values: readonly string[]): EchoRedactor {
   const usable = values.filter((v) => v.length > 0);
-  if (usable.length === 0) return value;
+  if (usable.length === 0) return NO_VALUES;
   const m = matcher(usable);
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrub(m, v);
@@ -131,15 +138,32 @@ export function redactEchoJson(value: unknown, values: readonly string[]): unkno
     }
     return v;
   };
-  return walk(value);
+  return { contains: (t) => contains(m, t), text: (t) => scrub(m, t), json: walk };
 }
 
-/** Response headers with echoed values replaced; every header stays a separate entry (each Set-Cookie too). */
-export function redactHeaders(headers: Headers, values: readonly string[]): Headers {
+/** An echoed value is replaced literally, URL-encoded, JSON-escaped and as base64; empty values are ignored. */
+export function redactEcho(text: string, values: readonly string[]): string {
+  return echoRedactor(values).text(text);
+}
+
+/** Replaces echoed values in parsed JSON: keys, strings, and numbers that spell a digits-only value. */
+export function redactEchoJson(value: unknown, values: readonly string[]): unknown {
+  return echoRedactor(values).json(value);
+}
+
+/**
+ * Response headers with echoed values replaced and the `dropped` ones left out; every header stays a separate entry
+ * (each Set-Cookie too).
+ */
+export function redactHeaders(
+  headers: Headers,
+  redactor: EchoRedactor,
+  dropped: ReadonlySet<string> = new Set(),
+): Headers {
   const out = new Headers();
   headers.forEach((value, name) => {
     // append, not set: each Set-Cookie arrives separately and must stay separate.
-    out.append(name, redactEcho(value, values));
+    if (!dropped.has(name)) out.append(name, redactor.text(value));
   });
   return out;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { redactEcho, redactEchoJson } from '../src/index.ts';
-import { redactHeaders } from '../src/redact.ts';
+import { echoRedactor, redactHeaders } from '../src/redact.ts';
 
 const R = '[REDACTED]';
 /** A value with characters that encoders treat differently: "/", "+", "=", a space and "~". */
@@ -117,14 +117,15 @@ describe('echo redaction', () => {
     expect(redactEcho('x=%ff secret%2Dvalue-1', ['secret-value-1'])).toBe(R);
   });
 
-  it('redacts response headers and keeps each Set-Cookie separate', () => {
+  it('redacts response headers, drops the listed ones and keeps each Set-Cookie separate', () => {
     const headers = new Headers({ 'x-echo': `token=${VALUE}`, 'content-type': 'text/plain' });
     headers.append('set-cookie', 'a=1');
     headers.append('set-cookie', `b=${encodeURIComponent(VALUE)}`);
-    const out = redactHeaders(headers, [VALUE]);
+    const out = redactHeaders(headers, echoRedactor([VALUE]), new Set(['content-type']));
     expect(out.get('x-echo')).toBe(`token=${R}`);
-    expect(out.get('content-type')).toBe('text/plain');
+    expect(out.has('content-type')).toBe(false);
     expect(out.getSetCookie()).toEqual(['a=1', `b=${R}`]);
-    expect(redactHeaders(headers, []).get('x-echo')).toBe(`token=${VALUE}`);
+    expect(redactHeaders(headers, echoRedactor([])).get('x-echo')).toBe(`token=${VALUE}`);
+    expect(redactHeaders(headers, echoRedactor([''])).get('content-type')).toBe('text/plain');
   });
 });

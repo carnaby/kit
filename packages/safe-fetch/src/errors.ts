@@ -14,7 +14,8 @@ export type SafeFetchErrorCode =
 
 /**
  * Where a request stopped: `url` the checks on an address before any connection, `dns` the DNS answer inside the
- * socket lookup, `connect` opening the connection, `response` the answer.
+ * socket lookup, `connect` opening the connection, `response` the answer. For `timeout` and `aborted`, `response`
+ * means the headers had arrived (the body was being read) and `connect` anything before them.
  */
 export type SafeFetchPhase = 'url' | 'dns' | 'connect' | 'response';
 
@@ -66,6 +67,14 @@ const CONNECTION_LOST_CODES = new Set([
   'UND_ERR_BODY_TIMEOUT',
 ]);
 
+/** What stopped a request through its signal: the caller's abort or our own timeout. */
+export type StopReason = 'aborted' | 'timeout';
+
+const STOP_MESSAGES: Readonly<Record<StopReason, string>> = {
+  aborted: 'Request aborted',
+  timeout: 'Request timed out',
+};
+
 /** Every string `code` on an error, its `cause` chain and its aggregated `errors`, a few levels deep. */
 function collectErrorCodes(error: unknown, depth = 0): string[] {
   if (depth > 4 || typeof error !== 'object' || error === null) return [];
@@ -82,11 +91,19 @@ function collectErrorCodes(error: unknown, depth = 0): string[] {
 /**
  * The error of a failed request as a `SafeFetchError` that says only what kind of failure it was: client errors can
  * describe the request (its URL, a query secret, a header value), so none of their text, and no `cause`, is kept.
- * `hop` is the hop the failure happened on and `host` its host name (kept only for `blocked_address`). A
- * `SafeFetchError` is returned as it is.
+ * `hop` is the hop the failure happened on and `host` its host name (kept only for `blocked_address`). `stopped`
+ * says the request's signal had fired, so the failure is that abort or timeout, whatever the client threw (the
+ * caller's abort reason is never kept either). A `SafeFetchError` is returned as it is.
  */
-export function rewriteError(error: unknown, hop: number, host: string): SafeFetchError {
+export function rewriteError(
+  error: unknown,
+  hop: number,
+  host: string,
+  stopped?: { reason: StopReason; phase: SafeFetchPhase },
+): SafeFetchError {
   if (error instanceof SafeFetchError) return error;
+  if (stopped)
+    return new SafeFetchError(stopped.reason, STOP_MESSAGES[stopped.reason], { hop, phase: stopped.phase });
   const codes = collectErrorCodes(error);
   if (codes.includes('EBLOCKED')) {
     return new SafeFetchError('blocked_address', BLOCKED_ADDRESS_MESSAGE, { hop, phase: 'dns', host });

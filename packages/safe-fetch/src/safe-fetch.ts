@@ -7,15 +7,22 @@ import { fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError } from './errors.ts';
 import { checkUrl, dispatcherFor, type Hop, redirectTarget } from './hop.ts';
 import type { PrivateHosts } from './private-hosts.ts';
+import {
+  combineSignals,
+  type Deadline,
+  finalizeResponse,
+  lowerOnly,
+  MAX_REDIRECTS,
+  MAX_TIMER_MS,
+  STRICT_MAX_BYTES,
+  STRICT_TIMEOUT_MS,
+} from './response.ts';
 import type { AttachableCredential, CredentialProvider, DnsResolver, HopGuard } from './types.ts';
 
-const MAX_REDIRECTS = 3;
 /** Like native fetch: the caller's own credentials never follow a redirect to another origin. */
 const CROSS_ORIGIN_DROPPED_HEADERS = ['authorization', 'cookie', 'proxy-authorization'] as const;
-const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
 type UndiciRequestInit = NonNullable<Parameters<typeof undiciFetch>[1]>;
-type UndiciResponse = Awaited<ReturnType<typeof undiciFetch>>;
 
 export interface SafeFetchOptions {
   /**
@@ -28,8 +35,16 @@ export interface SafeFetchOptions {
   credentials?: readonly CredentialProvider[];
   /** Called on every hop after its checks; its last call is the final URL. */
   beforeHop?: HopGuard;
+  /**
+   * `strict` (the default): at most 5 MB and 10 s (both only lowerable), the body read and redacted of echoed
+   * credential values. `streaming`: a 2xx body is streamed as it is (no cap, no redaction, no timeout unless
+   * `timeoutMs` sets one); any other body is read up to 64 kB and redacted. The address checks, redirects, error
+   * rewriting and header redaction are the same in both.
+   */
   limits?: 'strict' | 'streaming';
+  /** `strict` only: at most 5 MB (the default); a higher value is capped. */
   maxBytes?: number;
+  /** For the whole request, body included. `strict`: at most 10 s (the default); a higher value is capped. */
   timeoutMs?: number;
   /** At most 3 (the default); a higher value is capped. */
   maxRedirects?: number;
@@ -53,15 +68,6 @@ async function fromCaller<T>(call: () => Promise<T>): Promise<T> {
   } catch (error) {
     throw new CallerError(error);
   }
-}
-
-/**
- * A caller limit that can only lower `cap`: rounded and clamped to [0, cap]. `undefined`, NaN and ±Infinity give
- * `undefined`, so the default applies and no bad value can lift a cap.
- */
-function lowerOnly(requested: number | undefined, cap: number): number | undefined {
-  if (requested === undefined || !Number.isFinite(requested)) return undefined;
-  return Math.min(Math.max(Math.round(requested), 0), cap);
 }
 
 /** The request for one hop: a copy of the URL (plus query secrets) and the headers with the credentials. */
@@ -121,21 +127,6 @@ function isStreamBody(body: unknown): boolean {
   return typeof (body as { getReader?: unknown } | null | undefined)?.getReader === 'function';
 }
 
-/** A new global Response: never the undici one, and without `url` (it may carry a query secret). */
-async function toResponse(response: UndiciResponse, method: string): Promise<Response> {
-  const headers = new Headers();
-  response.headers.forEach((value, name) => {
-    // append, not set: each Set-Cookie arrives separately and must stay separate.
-    headers.append(name, value);
-  });
-  const init = { status: response.status, statusText: response.statusText, headers };
-  if (NULL_BODY_STATUSES.has(response.status) || method === 'HEAD') {
-    await response.body?.cancel().catch(() => undefined);
-    return new Response(null, init);
-  }
-  return new Response(response.body as unknown as ReadableStream<Uint8Array> | null, init);
-}
-
 const hostOf = (url: URL): string => url.hostname.replace(/^\[|\]$/g, '');
 
 /**
@@ -149,9 +140,17 @@ export async function safeFetch(
   options: SafeFetchOptions,
 ): Promise<Response> {
   let hop: Hop | undefined;
+  let stopped: Deadline['stopped'] = () => undefined;
   // Everything, option parsing included, runs inside the try: a bad option or header never escapes unrewritten.
   try {
     const request = init ?? {};
+    const strict = (options.limits ?? 'strict') === 'strict';
+    const maxBytes = lowerOnly(options.maxBytes, STRICT_MAX_BYTES) ?? STRICT_MAX_BYTES;
+    const timeoutMs = strict
+      ? (lowerOnly(options.timeoutMs, STRICT_TIMEOUT_MS) ?? STRICT_TIMEOUT_MS)
+      : lowerOnly(options.timeoutMs, MAX_TIMER_MS);
+    const deadline = combineSignals(request.signal ?? undefined, timeoutMs);
+    stopped = deadline.stopped;
     const maxRedirects = lowerOnly(options.maxRedirects, MAX_REDIRECTS) ?? MAX_REDIRECTS;
     const method = (request.method ?? 'GET').toUpperCase();
     const canFollow = method === 'GET' || method === 'HEAD';
@@ -160,6 +159,8 @@ export async function safeFetch(
       baseHeaders.set('user-agent', options.userAgent);
     }
 
+    /** Every credential value sent on any hop, redacted from the response wherever it is echoed. */
+    const sent: string[] = [];
     hop = checkUrl(input, options.privateHosts, 0);
     for (;;) {
       const current: Hop = hop;
@@ -173,19 +174,28 @@ export async function safeFetch(
       for (const provider of options.credentials ?? []) {
         credentials.push(await fromCaller(() => provider(new URL(checked))));
       }
+      sent.push(...credentials.map((c) => c.value));
       const { target, headers } = attach(current.url, baseHeaders, credentials);
       const response = await undiciFetch(target, {
         method,
         headers,
         body: (request.body ?? undefined) as UndiciRequestInit['body'],
         redirect: 'manual',
-        signal: request.signal ?? undefined,
+        signal: deadline.signal,
         dispatcher: dispatcherFor(current.mode, options.privateHosts, options.dnsResolver),
         ...(isStreamBody(request.body) ? { duplex: 'half' as const } : {}),
       });
       const location = response.headers.get('location');
-      if (response.status < 300 || response.status >= 400 || !location)
-        return await toResponse(response, method);
+      if (response.status < 300 || response.status >= 400 || !location) {
+        return await finalizeResponse(response, {
+          strict,
+          maxBytes,
+          method,
+          values: sent,
+          hop: current.index,
+          stopped,
+        });
+      }
 
       await response.body?.cancel().catch(() => undefined);
       if (!canFollow) {
@@ -209,7 +219,14 @@ export async function safeFetch(
     }
   } catch (error) {
     if (error instanceof CallerError) throw error.error;
-    throw rewriteError(error, hop?.index ?? 0, hop ? hostOf(hop.url) : '');
+    // Errors after the headers leave `finalizeResponse` rewritten already; anything here came before them.
+    const reason = stopped();
+    throw rewriteError(
+      error,
+      hop?.index ?? 0,
+      hop ? hostOf(hop.url) : '',
+      reason && { reason, phase: 'connect' },
+    );
   }
 }
 
