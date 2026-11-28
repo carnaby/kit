@@ -163,13 +163,15 @@ export async function safeFetch(
     hop = checkUrl(input, options.privateHosts, 0);
     for (;;) {
       const current: Hop = hop;
+      // Each hook gets its own copy: the checked URL is never handed out, so no hook can change where the hop goes.
+      const checked = current.url.href;
       if (options.beforeHop) {
         const guard = options.beforeHop;
-        await fromCaller(() => guard(current.url));
+        await fromCaller(() => guard(new URL(checked)));
       }
       const credentials: AttachableCredential[] = [];
       for (const provider of options.credentials ?? []) {
-        credentials.push(await fromCaller(() => provider(current.url)));
+        credentials.push(await fromCaller(() => provider(new URL(checked))));
       }
       const { target, headers } = attach(current.url, baseHeaders, credentials);
       const response = await undiciFetch(target, {

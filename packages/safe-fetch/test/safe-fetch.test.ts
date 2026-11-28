@@ -408,6 +408,81 @@ describe('credential attachment and redirects', () => {
     expect(hops).toEqual([`${server.origin}/one`, `${server.origin}/two`, `${server.origin}/three?page=2`]);
   });
 
+  it('sends a hop where it was checked even when beforeHop changes the URL it was given', async () => {
+    const serverB = await startServer();
+    const serverA = await startServer((req, res) => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/next' });
+        res.end();
+        return;
+      }
+      res.end('a');
+    });
+    const portB = new URL(serverB.origin).port;
+    const seen: string[] = [];
+    const response = await safeFetch(`${serverA.origin}/start`, undefined, {
+      privateHosts: LOCAL,
+      beforeHop: async (url) => {
+        url.port = portB;
+        url.pathname = '/rewritten';
+      },
+      credentials: [
+        async (url) => {
+          seen.push(url.href);
+          return { placement: 'bearer', paramName: null, value: 'tok-hook-1' };
+        },
+      ],
+    });
+    expect(await response.text()).toBe('a');
+    expect(serverA.requests.map((r) => r.url)).toEqual(['/start', '/next']);
+    expect(serverB.requests).toHaveLength(0);
+    expect(seen).toEqual([`${serverA.origin}/start`, `${serverA.origin}/next`]);
+  });
+
+  it('sends a hop where it was checked even when a provider changes the URL it was given', async () => {
+    const serverB = await startServer();
+    const serverA = await startServer();
+    const portB = new URL(serverB.origin).port;
+    const seen: string[] = [];
+    await safeFetch(`${serverA.origin}/x`, undefined, {
+      privateHosts: LOCAL,
+      credentials: [
+        async (url) => {
+          url.port = portB;
+          url.protocol = 'https:';
+          return { placement: 'bearer', paramName: null, value: 'tok-first' };
+        },
+        async (url) => {
+          seen.push(url.href);
+          return { placement: 'header', paramName: 'x-second', value: 'tok-second' };
+        },
+      ],
+    });
+    expect(serverA.requests).toHaveLength(1);
+    expect(serverA.requests[0]?.headers.authorization).toBe('Bearer tok-first');
+    expect(serverB.requests).toHaveLength(0);
+    expect(seen).toEqual([`${serverA.origin}/x`]);
+  });
+
+  it('keeps a public-only request from being turned into plain http to loopback by its guard', async () => {
+    const local = await startServer();
+    const port = new URL(local.origin).port;
+    const error = await failure(
+      safeFetch('https://api.example.test/x', undefined, {
+        privateHosts: null,
+        // Refused in the lookup when the URL is not rewritten; nothing is ever connected to.
+        dnsResolver: fakeResolver(['127.0.0.2']),
+        beforeHop: async (url) => {
+          url.protocol = 'http:';
+          url.host = `127.0.0.1:${port}`;
+        },
+        credentials: [async () => ({ placement: 'bearer', paramName: null, value: 'tok-public' })],
+      }),
+    );
+    expect(error).toMatchObject({ code: 'blocked_address', phase: 'dns', host: 'api.example.test' });
+    expect(local.requests).toHaveLength(0);
+  });
+
   it('calls beforeHop before any credential provider on a hop', async () => {
     const server = await startServer();
     const order: string[] = [];
