@@ -44,3 +44,58 @@ export class SafeFetchError extends Error {
     if (details.host !== undefined) this.host = details.host;
   }
 }
+
+export const BLOCKED_ADDRESS_MESSAGE = 'Address is in a private or local network';
+
+/** Codes that mean no connection was opened, so nothing reached the server. */
+const CONNECT_PHASE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+/** A connection that opened and then broke: the request may or may not have reached the server. */
+const CONNECTION_LOST_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+/** Every string `code` on an error, its `cause` chain and its aggregated `errors`, a few levels deep. */
+function collectErrorCodes(error: unknown, depth = 0): string[] {
+  if (depth > 4 || typeof error !== 'object' || error === null) return [];
+  const record = error as { code?: unknown; cause?: unknown; errors?: unknown };
+  const own = typeof record.code === 'string' ? [record.code] : [];
+  const nested = Array.isArray(record.errors) ? record.errors : [];
+  return [
+    ...own,
+    ...collectErrorCodes(record.cause, depth + 1),
+    ...nested.flatMap((item: unknown) => collectErrorCodes(item, depth + 1)),
+  ];
+}
+
+/**
+ * The error of a failed request as a `SafeFetchError` that says only what kind of failure it was: client errors can
+ * describe the request (its URL, a query secret, a header value), so none of their text, and no `cause`, is kept.
+ * `hop` is the hop the failure happened on and `host` its host name (kept only for `blocked_address`). A
+ * `SafeFetchError` is returned as it is.
+ */
+export function rewriteError(error: unknown, hop: number, host: string): SafeFetchError {
+  if (error instanceof SafeFetchError) return error;
+  const codes = collectErrorCodes(error);
+  if (codes.includes('EBLOCKED')) {
+    return new SafeFetchError('blocked_address', BLOCKED_ADDRESS_MESSAGE, { hop, phase: 'dns', host });
+  }
+  if (codes.length > 0 && codes.every((code) => CONNECT_PHASE_CODES.has(code))) {
+    return new SafeFetchError('connect_failed', 'Request failed', { hop, phase: 'connect' });
+  }
+  if (codes.some((code) => CONNECTION_LOST_CODES.has(code))) {
+    return new SafeFetchError('connection_lost', 'Request failed', { hop, phase: 'response' });
+  }
+  return new SafeFetchError('failed', 'Request failed', { hop, phase: 'response' });
+}

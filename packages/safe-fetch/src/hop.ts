@@ -6,7 +6,7 @@ import { lookup as dnsLookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
 import { Agent, type Dispatcher } from 'undici';
 import { isMetadataAddress, isPrivateAddress } from './addresses.ts';
-import { SafeFetchError, type SafeFetchErrorCode } from './errors.ts';
+import { BLOCKED_ADDRESS_MESSAGE, SafeFetchError, type SafeFetchErrorCode } from './errors.ts';
 import type { PrivateHosts } from './private-hosts.ts';
 import type { DnsResolver } from './types.ts';
 
@@ -30,7 +30,7 @@ const MESSAGES = {
   credentials: 'URLs with credentials are not allowed',
   plainHttp: 'Plain http:// is allowed only for listed private hosts',
   port: 'Only the default HTTPS port is allowed, other ports only for hosts listed with them',
-  blocked: 'Address is in a private or local network',
+  blocked: BLOCKED_ADDRESS_MESSAGE,
   badRedirect: 'Invalid redirect location',
   downgrade: 'Redirect from https:// to http:// was stopped',
 } as const;
