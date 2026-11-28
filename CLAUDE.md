@@ -1,26 +1,31 @@
 # kit
 
-Verejné monorepo zdieľaných npm balíkov `@carnaby/*` pre aplikácie autora (TypeScript, Node). Každý balík má vlastnú
-verziu a vydáva sa samostatne. Prvé balíky: `@carnaby/safe-fetch` (HTTP klient s ochranou pred SSRF) a `@carnaby/vault`
-(šifrované tajomstvá viazané na cieľ).
+Public monorepo of shared npm packages `@carnaby/*` for the author's applications (TypeScript, Node). Each package has
+its own version and is released on its own. First packages: `@carnaby/safe-fetch` (HTTP client with SSRF protection)
+and `@carnaby/vault` (encrypted secrets bound to their target).
 
-## Pravidlá
+## Rules
 
-- **Verejné repo.** Do gitu nepatria detaily infraštruktúry (mená strojov, IP, cesty na serveroch, siete, zálohy),
-  mená klientov ani súkromné projekty, súkromný e-mail. Commity iba s GitHub noreply adresou; identitu gitu nemeň.
-  Zadania, návrhy, plány a handoff sú v `docs/` (mimo gitu, v Tabule).
-- **CI iba na GitHub-hosted runneroch** (`ubuntu-latest`), nikdy self-hosted: PR z cudzieho forku by na vlastnom stroji
-  spustil cudzí kód.
-- **Bezpečnostný kód:** každá zmena s testom, ktorý bez nej padá. Recenzia najsilnejším modelom pred vydaním.
-- Vydanie balíka, vytvorenie repa na GitHube, zmena viditeľnosti a publikovanie na npm iba so súhlasom autora.
+- **Public repo.** Git never gets infrastructure details (machine names, IPs, server paths, networks, backups), client
+  names, private projects or a private e-mail address. Commit only with the GitHub noreply address; never change the
+  git identity. Briefs, designs, plans and the handoff live in `docs/` (outside git, kept in Tabula).
+- **English only** for everything in the repo: code, comments, error messages, READMEs, changesets, commit messages.
+  The private files in `docs/` may be in Slovak.
+- **CI only on GitHub-hosted runners** (`ubuntu-latest`), never self-hosted: a pull request from someone else's fork
+  would run their code on our own machine.
+- **Security code:** every change comes with a test that fails without it. Review by the most capable model before a
+  release.
+- Releasing a package, creating the GitHub repo, changing its visibility and publishing to npm only with the author's
+  consent.
 
 ## Handoff state (read at session start)
 - Handoff state (gitignored, kept in Tabula): `docs/handoff/kit-agent.md`
 - Agent knowledge (gitignored, kept in Tabula): `docs/agents/kit-agent.md` (role, sources, decisions in force, silent
   traps). Read it too before your first answer; on the web `read_file` it from Tabula.
 
-The last session's handoff is imported below. Read it before answering anything, continue from its "Pokračuj tu"
-section (offer it when the user gives no other task) and check its "Overený stav" against reality before relying on it.
+The last session's handoff is imported below (it is written in Slovak). Read it before answering anything, continue
+from its "Pokračuj tu" (continue here) section (offer it when the user gives no other task) and check its
+"Overený stav" (verified state) against reality before relying on it.
 
 @docs/handoff/kit-agent.md
 
