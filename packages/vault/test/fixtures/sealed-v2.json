@@ -1,0 +1,79 @@
+{
+  "keyIdLabel": "example-secrets-key-id",
+  "aadLabel": "example-secret-v1",
+  "currentKey": "cwS8+QTC5RO6cM3Qn5tHS5nbzJ7Mm58jWxo4LoKq8fw=",
+  "previousKey": "C3GLn5ObHEoqNHaD27fPtMaMjlEUBgTu1MdKvH79FQg=",
+  "currentKeyId": "5e7b717ac1868514",
+  "previousKeyId": "b591295edf03e640",
+  "cases": [
+    {
+      "id": "faf6be9c-1220-4285-b9ee-06b18d3fe4e0",
+      "ref": "api-token",
+      "binding": {
+        "kind": "http",
+        "origin": "https://api.example.com",
+        "pathPrefix": "/v1/",
+        "placement": "bearer",
+        "paramName": null
+      },
+      "keyId": "5e7b717ac1868514",
+      "sealed": "v2.m1MEcGu_G0wJyOxh.IP50l6CPn50oEoH0bCpCcg.7AGX3aL95-MW6ZWh",
+      "plaintext": "test-value-1"
+    },
+    {
+      "id": "1707f325-5fe8-4eb7-888b-198696c66996",
+      "ref": "monitor-token",
+      "binding": {
+        "kind": "http",
+        "origin": "https://status.example",
+        "pathPrefix": "/",
+        "placement": "header",
+        "paramName": "X-Monitor-Token"
+      },
+      "keyId": "5e7b717ac1868514",
+      "sealed": "v2.LsihMFG-_ThdDshE.fPeh9aBBHDDTc1ut3TUtNA.Db1MTImrMXnXci-z",
+      "plaintext": "test-value-2"
+    },
+    {
+      "id": "faef2488-8ada-4e75-b9bc-d2e348452e81",
+      "ref": "maps-key",
+      "binding": {
+        "kind": "http",
+        "origin": "https://maps.example.com",
+        "pathPrefix": "/api/",
+        "placement": "query",
+        "paramName": "key"
+      },
+      "keyId": "5e7b717ac1868514",
+      "sealed": "v2.vyC-zh76oyWixVjB.riHd93GodkTgEW77pd3aFA.5kgsinA32onOCubX",
+      "plaintext": "test-value-3"
+    },
+    {
+      "id": "1bee3b61-6d4b-46c3-a7cb-dda8749999c2",
+      "ref": "smtp-password",
+      "binding": {
+        "kind": "smtp",
+        "host": "smtp.example.com",
+        "port": 587,
+        "user": "robot@example.com"
+      },
+      "keyId": "5e7b717ac1868514",
+      "sealed": "v2.oV-B_Az-dysp8peL.es9GwAxitmJA1BWNMP32kQ.7y_W8cGvXQ_qeYbL",
+      "plaintext": "test-value-4"
+    },
+    {
+      "id": "6eba5c99-f963-4374-aa4f-312070ea6b40",
+      "ref": "old-token",
+      "binding": {
+        "kind": "http",
+        "origin": "https://old.example.com",
+        "pathPrefix": "/",
+        "placement": "bearer",
+        "paramName": null
+      },
+      "keyId": "b591295edf03e640",
+      "sealed": "v2.eb42cjdZ-uI9n1q7.y7_Ao3t8lk5L9uC_zZ8P-g.DzPdbVYfdTmIEQ6X",
+      "plaintext": "test-value-5"
+    }
+  ]
+}
