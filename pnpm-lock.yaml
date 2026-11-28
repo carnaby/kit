@@ -35,6 +35,10 @@ importers:
       '@carnaby/safe-fetch':
         specifier: workspace:^
         version: link:../safe-fetch
+    devDependencies:
+      undici:
+        specifier: ^8.12.4
+        version: 8.14.0
 
 packages:
 

@@ -118,13 +118,25 @@ async function failure(pending: Promise<unknown>): Promise<unknown> {
 }
 
 /** Whether a recorded request carried the value anywhere (a header, the URL or the body). */
-const carries = (request: RecordedRequest | undefined, value: string): boolean =>
-  JSON.stringify(request ?? null).includes(value);
+function carries(request: RecordedRequest | undefined, canary: Canary): boolean {
+  try {
+    canary.assertAbsent(request);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * A canary whose JSON-escaped, URL- and form-encoded spellings all differ from the value itself, so a leak in any
+ * one encoding is caught; still printable ASCII, as an HTTP secret must be.
+ */
+const encodingCanary = (label: string): Canary => createCanary(`${label}+/=&"`);
 
 describe('anti-goals', () => {
   it('the secret never reaches a foreign target', async () => {
     for (const [placement, paramName] of PLACEMENTS) {
-      const canary = createCanary(`foreign-${placement}`);
+      const canary = encodingCanary(`foreign-${placement}`);
       const foreign = await fakeServer();
       const api = await fakeServer((req, res) => {
         const self = `127.0.0.1:${req.socket.localPort}`;
@@ -155,7 +167,7 @@ describe('anti-goals', () => {
 
       // Control: a redirect inside the binding carries the secret on both hops.
       expect((await safeFetch(`${api.origin}/v1/same`, undefined, options)).status).toBe(200);
-      expect(api.requests.map((r) => [r.url.split('?')[0], carries(r, canary.value)])).toEqual([
+      expect(api.requests.map((r) => [r.url.split('?')[0], carries(r, canary)])).toEqual([
         ['/v1/same', true],
         ['/v1/orders', true],
       ]);
@@ -172,7 +184,7 @@ describe('anti-goals', () => {
         const error = await failure(safeFetch(`${api.origin}${path}`, undefined, options));
         expect(error, `${placement} ${path}`).toBeInstanceOf(SecretBindingError);
         // The bound hop got the secret, the redirect target got nothing at all, not even an anonymous request.
-        expect(api.requests.slice(before).map((r) => carries(r, canary.value))).toEqual([true]);
+        expect(api.requests.slice(before).map((r) => carries(r, canary))).toEqual([true]);
         errors.push(error);
       }
       expect(foreign.requests).toEqual([]);
@@ -198,7 +210,7 @@ describe('anti-goals', () => {
         expect(error).toMatchObject({ code: 'redirect_rejected', hop: 1, phase: 'url' });
         errors.push(error);
       }
-      expect(secure.requests.map((r) => carries(r, canary.value))).toEqual([true, true]);
+      expect(secure.requests.map((r) => carries(r, canary))).toEqual([true, true]);
       expect(foreign.requests).toEqual([]);
 
       canary.assertAbsent(...errors);
@@ -252,7 +264,7 @@ describe('anti-goals', () => {
 
     // Control: the name answering with the listed address alone reaches the server with the secret.
     expect(await (await via(['127.0.0.1'])).text()).toBe('ok');
-    expect(api.requests.map((r) => carries(r, canary.value))).toEqual([true]);
+    expect(api.requests.map((r) => carries(r, canary))).toEqual([true]);
 
     const errors: unknown[] = [];
     for (const answer of [
@@ -301,12 +313,14 @@ describe('anti-goals', () => {
     const canaries: Canary[] = [];
     try {
       for (const [placement, paramName] of PLACEMENTS) {
-        const canary = createCanary(`canary-${placement}`);
+        const canary = encodingCanary(`canary-${placement}`);
         canaries.push(canary);
         const value = canary.value;
         const echoes = {
           raw: value,
           encoded: encodeURIComponent(value),
+          form: new URLSearchParams({ v: value }).toString().slice(2),
+          json: JSON.stringify(value),
           base64: Buffer.from(value).toString('base64'),
           base64url: Buffer.from(value).toString('base64url'),
           basic: Buffer.from(`user:${value}`).toString('base64'),
@@ -319,13 +333,19 @@ describe('anti-goals', () => {
               return res
                 .writeHead(200, { 'content-type': 'application/json' })
                 .end(JSON.stringify({ received, echoes, [`key:${value}`]: 1 }));
+            case '/v1/echo-text':
+              // Every spelling as plain text, outside any JSON string.
+              return res
+                .writeHead(200, { 'content-type': 'text/plain' })
+                .end(Object.values(echoes).join('\n'));
             case '/v1/echo-header':
               return res
                 .writeHead(200, `OK ${value}`, {
                   'x-echo': value,
                   'x-echo-url': req.url ?? '',
                   'set-cookie': `session=${value}`,
-                  'www-authenticate': `Bearer realm="${echoes.base64}"`,
+                  'www-authenticate': `Bearer realm="${echoes.base64}", error="${echoes.encoded}"`,
+                  'x-echo-form': echoes.form,
                   location: `/v1/x?got=${value}`,
                 })
                 .end('ok');
@@ -368,7 +388,7 @@ describe('anti-goals', () => {
         };
 
         // Echoes in a body and in response headers and status text, redacted in strict mode.
-        for (const path of ['/v1/echo-body', '/v1/echo-header', '/v1/unauthorized']) {
+        for (const path of ['/v1/echo-body', '/v1/echo-text', '/v1/echo-header', '/v1/unauthorized']) {
           const res = await safeFetch(`${api.origin}${path}`, undefined, options);
           outputs.push(res, res.headers, await res.text());
         }
@@ -454,7 +474,7 @@ describe('anti-goals', () => {
 
         // Every request that reached the API carried the secret, so each path above had it to leak.
         expect(api.requests.length).toBeGreaterThan(0);
-        expect(api.requests.filter((r) => !carries(r, value)).map((r) => r.url)).toEqual([]);
+        expect(api.requests.filter((r) => !carries(r, canary)).map((r) => r.url)).toEqual([]);
         expect(foreign.requests).toEqual([]);
         // A log line passed through the process redaction set.
         outputs.push(sanitize(`request failed: Bearer ${value}`));

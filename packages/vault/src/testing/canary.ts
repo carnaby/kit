@@ -4,12 +4,13 @@ export interface Canary {
   /** A unique value to stand in for a secret: `<prefix>-` and 24 random hex digits. */
   readonly value: string;
   /**
-   * Throws a plain `Error` when the value appears in any of `outputs`. Strings are searched as they are; errors with
-   * their name, message, stack, cause chain and every own property; `Headers`; a `Request` or `Response` by its URL,
-   * status text and headers (a body is the caller's to read, then pass the text); URLs, binary data, arrays, maps,
-   * sets and objects (keys and values, or `toJSON()`). The spellings searched are the value as it is, JSON-escaped,
-   * URL- and form-encoded (all without case), and its base64 and base64url at every byte alignment. The message
-   * names the output by index and kind, and the spelling, never the value.
+   * Throws a plain `Error` when the value appears in any of `outputs`. Strings are searched as they are; `Headers`
+   * and a `Request` or `Response` of any fetch implementation by their entries, URL, method, status text and headers
+   * only (a body is the caller's to read, then pass the text); binary data decoded as UTF-8; every other object by
+   * all its own keys and values (non-enumerable, symbol-keyed and getters included), plus an error's name, message,
+   * stack and cause chain, a URL's text, map and set entries, and what `toJSON()` returns. The spellings searched
+   * are the value as it is, JSON-escaped, URL- and form-encoded (all without case), and its base64 and base64url at
+   * every byte alignment. The message names the output by index and constructor, and the spelling, never the value.
    */
   assertAbsent(...outputs: unknown[]): void;
 }
@@ -49,7 +50,27 @@ function spellings(value: string): Spelling[] {
   ];
 }
 
-/** Every string an output holds, as described on `assertAbsent`. Cycles are visited once. */
+/** `Headers`, `Request` and `Response` of any fetch implementation (the global ones or another copy of undici). */
+function tagOf(output: object): string {
+  return Object.prototype.toString.call(output).slice(8, -1);
+}
+
+const isHeadersLike = (o: object): o is { forEach(cb: (value: string, name: string) => void): void } =>
+  tagOf(o) === 'Headers' && typeof (o as { forEach?: unknown }).forEach === 'function';
+
+/** A property's value; a getter that throws counts as no value. */
+function read(output: object, key: PropertyKey): unknown {
+  try {
+    return Reflect.get(output, key);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Every string an output holds, as described on `assertAbsent`. Every object is walked by `Reflect.ownKeys`
+ * (non-enumerable and symbol keys, and getters, included), on top of what its kind adds. Cycles are visited once.
+ */
 function texts(output: unknown, seen: WeakSet<object>, out: string[]): void {
   if (output === null || output === undefined) return;
   if (typeof output === 'string') {
@@ -62,35 +83,18 @@ function texts(output: unknown, seen: WeakSet<object>, out: string[]): void {
   }
   if (seen.has(output)) return;
   seen.add(output);
-  if (output instanceof Error) {
-    out.push(output.name, output.message, output.stack ?? '');
-    for (const key of Reflect.ownKeys(output)) {
-      if (key === 'stack' || key === 'message') continue;
-      out.push(String(key));
-      texts((output as unknown as Record<PropertyKey, unknown>)[key], seen, out);
-    }
-    // A cause defined on a prototype (a getter) is not an own property.
-    if (!Object.hasOwn(output, 'cause')) texts(output.cause, seen, out);
-    return;
-  }
-  if (output instanceof Headers) {
+  if (isHeadersLike(output)) {
     output.forEach((value, name) => {
       out.push(`${name}: ${value}`);
     });
     return;
   }
-  if (output instanceof Response) {
-    out.push(output.url, output.statusText);
-    texts(output.headers, seen, out);
-    return;
-  }
-  if (output instanceof Request) {
-    out.push(output.url, output.method);
-    texts(output.headers, seen, out);
-    return;
-  }
-  if (output instanceof URL || output instanceof URLSearchParams) {
-    out.push(output.toString());
+  const tag = tagOf(output);
+  // Only the metadata: their own keys hold the body, which is the caller's to read.
+  if (tag === 'Response' || tag === 'Request') {
+    const message = output as { url?: unknown; statusText?: unknown; method?: unknown; headers?: unknown };
+    for (const field of [message.url, message.statusText, message.method]) texts(field, seen, out);
+    texts(message.headers, seen, out);
     return;
   }
   if (ArrayBuffer.isView(output)) {
@@ -101,33 +105,41 @@ function texts(output: unknown, seen: WeakSet<object>, out: string[]): void {
     out.push(Buffer.from(output).toString('utf8'));
     return;
   }
-  if (output instanceof Map) {
+  if (output instanceof Error) {
+    out.push(output.name, output.message, output.stack ?? '');
+    // A cause defined on a prototype (a getter) is not an own property.
+    if (!Object.hasOwn(output, 'cause')) texts(output.cause, seen, out);
+  } else if (output instanceof URL || output instanceof URLSearchParams) {
+    out.push(output.toString());
+  } else if (output instanceof Map) {
     for (const [key, value] of output) {
       texts(key, seen, out);
       texts(value, seen, out);
     }
-    return;
-  }
-  if (output instanceof Set || Array.isArray(output)) {
+  } else if (output instanceof Set) {
     for (const item of output) texts(item, seen, out);
-    return;
   }
-  const toJSON = (output as { toJSON?: unknown }).toJSON;
+  const toJSON = read(output, 'toJSON');
   if (typeof toJSON === 'function') {
-    texts(toJSON.call(output), seen, out);
-    return;
+    // In addition to the walk below: what JSON shows is one more place to look, not the only one.
+    try {
+      texts(toJSON.call(output), seen, out);
+    } catch {
+      // A toJSON that throws shows nothing.
+    }
   }
-  for (const [key, value] of Object.entries(output)) {
-    out.push(key);
-    texts(value, seen, out);
+  for (const key of Reflect.ownKeys(output)) {
+    out.push(String(key));
+    texts(read(output, key), seen, out);
   }
 }
 
+/** The output's kind for the failure message, from its constructor; never a name or message it holds. */
 function kindOf(output: unknown): string {
   if (output === null) return 'null';
   if (typeof output !== 'object') return typeof output;
-  if (output instanceof Error) return output.name;
-  return output.constructor?.name ?? 'object';
+  const name = (output as { constructor?: { name?: unknown } }).constructor?.name;
+  return typeof name === 'string' && name !== '' ? name : 'object';
 }
 
 /** A unique value to use as a secret in a test, and a check that it leaked into none of the captured outputs. */

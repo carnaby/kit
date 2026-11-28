@@ -1,4 +1,5 @@
 import { request } from 'node:http';
+import { Headers as UndiciHeaders, Request as UndiciRequest, Response as UndiciResponse } from 'undici';
 import { describe, expect, it } from 'vitest';
 import { type Keyring, secretRowAad } from '../src/index.ts';
 import { assertAadBound, createCanary, fakeResolver, startFakeServer } from '../src/testing/index.ts';
@@ -99,6 +100,36 @@ describe('createCanary', () => {
     // A response body is the caller's to read: only the read text is checked.
     expect(() => canary.assertAbsent(new Response(canary.value))).not.toThrow();
   });
+
+  it('is not fooled by toJSON, hidden or symbol-keyed properties, getters or a foreign Headers class', () => {
+    const canary = createCanary();
+    const hidden = Object.defineProperty({}, 'token', { value: canary.value, enumerable: false });
+    const getter = Object.defineProperty({}, 'token', { get: () => canary.value, enumerable: false });
+    const outputs: unknown[] = [
+      { secret: canary.value, toJSON: () => ({ secret: '[redacted]' }) },
+      hidden,
+      getter,
+      { [Symbol('token')]: canary.value },
+      { [Symbol(canary.value)]: 1 },
+      new UndiciHeaders({ 'x-echo': canary.value }),
+      new UndiciResponse('ok', { headers: { 'x-echo': canary.value } }),
+      new UndiciRequest(`https://api.example.com/?k=${canary.value}`),
+    ];
+    outputs.forEach((output, index) => {
+      expect(() => canary.assertAbsent(output), String(index)).toThrow('output 0');
+    });
+    // Still not the body of a foreign Response either.
+    expect(() => canary.assertAbsent(new UndiciResponse(canary.value))).not.toThrow();
+  });
+
+  it('never repeats the value in its message, even when an error name holds it', () => {
+    const canary = createCanary();
+    const named = new Error('failed');
+    named.name = canary.value;
+    const message = thrown(() => canary.assertAbsent(named));
+    expect(message).toContain('output 0');
+    expect(message).not.toContain(canary.value);
+  });
 });
 
 describe('startFakeServer', () => {
@@ -122,16 +153,22 @@ describe('startFakeServer', () => {
 
   it('records a request as soon as it arrives, even when the handler never answers', async () => {
     const server = await startFakeServer(() => {});
-    const ended = new Promise<string>((resolve) => {
-      request(`${server.origin}/hang`)
-        .on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'))
-        .on('response', () => resolve('response'))
-        .end();
-    });
-    await expect.poll(() => server.requests.length).toBe(1);
-    // close() ends the pending connection too, instead of waiting for it.
-    await server.close();
-    expect(await ended).toBe('ECONNRESET');
+    let closed = false;
+    try {
+      const ended = new Promise<string>((resolve) => {
+        request(`${server.origin}/hang`)
+          .on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'))
+          .on('response', () => resolve('response'))
+          .end();
+      });
+      await expect.poll(() => server.requests.length).toBe(1);
+      // close() ends the pending connection too, instead of waiting for it.
+      await server.close();
+      closed = true;
+      expect(await ended).toBe('ECONNRESET');
+    } finally {
+      if (!closed) await server.close();
+    }
   });
 });
 

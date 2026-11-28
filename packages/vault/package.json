@@ -43,5 +43,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run --root ../.. --project @carnaby/vault"
+  },
+  "devDependencies": {
+    "undici": "^8.12.4"
   }
 }
