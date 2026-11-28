@@ -5,7 +5,7 @@
  */
 import type { fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError, type StopReason } from './errors.ts';
-import { echoRedactor, redactHeaders } from './redact.ts';
+import { type EchoRedactor, echoRedactor, REDACTED, redactHeaders } from './redact.ts';
 
 type UndiciResponse = Awaited<ReturnType<typeof undiciFetch>>;
 
@@ -68,14 +68,24 @@ type Fail = (error: unknown) => SafeFetchError;
 const tooLarge = (hop: number): SafeFetchError =>
   new SafeFetchError('too_large', 'Response is larger than the allowed limit', { hop, phase: 'response' });
 
-/** The body up to `limit` bytes: past it `strict` fails with `too_large`, otherwise the rest is cut off. */
+/**
+ * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole: the
+ * longest spelling the matcher decodes is 14 bytes per byte of the value (a byte percent-encoded four times over,
+ * with each `%` written as a six-character JSON unicode escape), so 16 per byte covers every one of them.
+ */
+const SLACK_PER_VALUE_BYTE = 16;
+
+/**
+ * The body up to `limit` bytes: past it `strict` fails with `too_large`, otherwise the rest is cut off and `cut`
+ * says so.
+ */
 async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   limit: number,
   strict: boolean,
   hop: number,
-): Promise<Buffer> {
-  if (!body) return Buffer.alloc(0);
+): Promise<{ bytes: Buffer; cut: boolean }> {
+  if (!body) return { bytes: Buffer.alloc(0), cut: false };
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -86,12 +96,58 @@ async function readCapped(
       await reader.cancel().catch(() => undefined);
       if (strict) throw tooLarge(hop);
       chunks.push(value.subarray(0, limit - total));
-      break;
+      return { bytes: Buffer.concat(chunks), cut: true };
     }
     chunks.push(value);
     total += value.byteLength;
   }
-  return Buffer.concat(chunks);
+  return { bytes: Buffer.concat(chunks), cut: false };
+}
+
+/** A whole body with echoed values redacted; one with nothing echoed goes out byte for byte. */
+function redactedBody(bytes: Buffer, redactor: EchoRedactor, contentType: string): Buffer | string {
+  const text = bytes.toString('utf8');
+  // Nothing echoed: binary stays intact, JSON is not re-serialised.
+  if (!redactor.contains(text)) return bytes;
+  if (contentType.includes('json')) {
+    try {
+      return JSON.stringify(redactor.json(JSON.parse(text)));
+    } catch {
+      // Not valid JSON: plain-text redaction below.
+    }
+  }
+  return redactor.text(text);
+}
+
+/** `text` cut to at most `max` bytes, at a character boundary. */
+function cutBytes(text: string, max: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= max) return text;
+  let end = Math.max(max, 0);
+  while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
+/**
+ * An error body cut to `limit` bytes, redacted before the cut: `limit + slack` bytes are read, so every echo that
+ * reaches into the first `limit` bytes is seen whole. Only an echo cut off at the end of what was read can stay
+ * partly unredacted; it lies in the last `slack` bytes, which are dropped.
+ */
+async function truncatedErrorBody(
+  body: ReadableStream<Uint8Array> | null,
+  limit: number,
+  values: readonly string[],
+  redactor: EchoRedactor,
+  context: { hop: number; contentType: string },
+): Promise<Buffer | string> {
+  const slack = SLACK_PER_VALUE_BYTE * Math.max(0, ...values.map((v) => Buffer.byteLength(v, 'utf8')));
+  const { bytes, cut } = await readCapped(body, limit + slack, false, context.hop);
+  if (bytes.length <= limit) return redactedBody(bytes, redactor, context.contentType);
+  const text = bytes.toString('utf8');
+  if (!redactor.contains(text)) return bytes.subarray(0, limit);
+  const redacted = redactor.text(text);
+  if (redacted === REDACTED) return redacted;
+  return cutBytes(redacted, cut ? Math.min(limit, Buffer.byteLength(redacted, 'utf8') - slack) : limit);
 }
 
 /**
@@ -155,18 +211,16 @@ export async function finalizeResponse(
       await body?.cancel().catch(() => undefined);
       throw tooLarge(context.hop);
     }
-    const bytes = await readCapped(body, limit, context.strict, context.hop);
-    const text = bytes.toString('utf8');
-    // Nothing echoed: the body goes out byte for byte (binary intact, no JSON re-serialisation).
-    if (!redactor.contains(text)) return new Response(bytes, init);
-    if ((response.headers.get('content-type') ?? '').includes('json')) {
-      try {
-        return new Response(JSON.stringify(redactor.json(JSON.parse(text))), init);
-      } catch {
-        // Not valid JSON: plain-text redaction below.
-      }
+    const contentType = response.headers.get('content-type') ?? '';
+    if (context.strict) {
+      const { bytes } = await readCapped(body, limit, true, context.hop);
+      return new Response(redactedBody(bytes, redactor, contentType), init);
     }
-    return new Response(redactor.text(text), init);
+    const truncated = await truncatedErrorBody(body, limit, context.values, redactor, {
+      hop: context.hop,
+      contentType,
+    });
+    return new Response(truncated, init);
   } catch (error) {
     throw fail(error);
   }

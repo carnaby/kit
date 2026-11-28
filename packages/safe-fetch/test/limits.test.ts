@@ -627,6 +627,53 @@ describe('limits, errors and echo redaction', () => {
     expect(Buffer.concat(parts).equals(binary)).toBe(true);
   });
 
+  it('fails closed on a limits value it does not know: the strict caps apply', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(Buffer.alloc(6 * 1024 * 1024, 97));
+    });
+    for (const limits of ['STRICT', 'Streaming', 'none', ''] as never[]) {
+      await expect(
+        safeFetch(`${server.origin}/big`, undefined, { privateHosts: LOCAL, limits }),
+        String(limits),
+      ).rejects.toMatchObject({ code: 'too_large' });
+    }
+  });
+
+  it('redacts an echo that straddles the 64 kB cut of a streamed error body', async () => {
+    const token = 'straddle-secret-token-0123456789';
+    const at = 64 * 1024 - 6;
+    // Echoes before the cut shrink the text when redacted, which must not pull the straddling one into the result.
+    const echoes = `${token} `.repeat(500);
+    const bodies: Record<string, string> = {
+      '/plain': `${'a'.repeat(at)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
+      '/shifted': `${echoes}${'a'.repeat(at - echoes.length)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
+      '/encoded': `${'a'.repeat(at)}${encodeURIComponent(encodeURIComponent(token))}${'b'.repeat(6 * 1024)}`,
+    };
+    // An echo cut off at the end of what is read (64 kB plus 16 bytes per byte of the value), after echoes that
+    // shrink when redacted: it must not move into the first 64 kB of the result.
+    const readEnd = 64 * 1024 + 16 * token.length - 6;
+    bodies['/read-end'] = `${echoes}${'a'.repeat(readEnd - echoes.length)}${token}${'b'.repeat(8 * 1024)}`;
+    const server = await startServer((req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(bodies[req.url ?? ''] ?? '');
+    });
+    const streaming = createSafeFetch({
+      privateHosts: LOCAL,
+      limits: 'streaming',
+      credentials: [boundCredential(server.origin, token)],
+    });
+    for (const path of Object.keys(bodies)) {
+      const text = await (await streaming(`${server.origin}${path}`)).text();
+      expect(Buffer.byteLength(text), path).toBeLessThanOrEqual(64 * 1024);
+      for (let n = 4; n < token.length; n += 1) {
+        expect(text.endsWith(token.slice(0, n)), `${path} ${n}`).toBe(false);
+      }
+      expect(text, path).not.toContain(token.slice(0, -1));
+      expect(text.startsWith(['/shifted', '/read-end'].includes(path) ? `${R} ` : 'aaa'), path).toBe(true);
+    }
+  });
+
   it('streams a 2xx body above 5 MB in streaming mode and truncates a large error body to 64 kB', async () => {
     const server = await startServer((req, res) => {
       if (req.url === '/big') {

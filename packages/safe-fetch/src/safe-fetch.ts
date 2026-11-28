@@ -144,7 +144,8 @@ export async function safeFetch(
   // Everything, option parsing included, runs inside the try: a bad option or header never escapes unrewritten.
   try {
     const request = init ?? {};
-    const strict = (options.limits ?? 'strict') === 'strict';
+    // Fails closed: anything but exactly 'streaming' keeps the strict caps.
+    const strict = options.limits !== 'streaming';
     const maxBytes = lowerOnly(options.maxBytes, STRICT_MAX_BYTES) ?? STRICT_MAX_BYTES;
     const timeoutMs = strict
       ? (lowerOnly(options.timeoutMs, STRICT_TIMEOUT_MS) ?? STRICT_TIMEOUT_MS)

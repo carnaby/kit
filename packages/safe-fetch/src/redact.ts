@@ -5,7 +5,7 @@
  * splitting across fields).
  */
 
-const REDACTED = '[REDACTED]';
+export const REDACTED = '[REDACTED]';
 /** Significant digits shorter than this are too common to treat a number as an echo of a digits-only value. */
 const MIN_NUMERIC_NEEDLE = 8;
 
