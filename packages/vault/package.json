@@ -1,0 +1,47 @@
+{
+  "name": "@carnaby/vault",
+  "version": "0.0.0",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "@carnaby/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./binding": {
+      "@carnaby/source": "./src/binding/index.ts",
+      "types": "./dist/binding/index.d.ts",
+      "default": "./dist/binding/index.js"
+    },
+    "./testing": {
+      "@carnaby/source": "./src/testing/index.ts",
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    }
+  },
+  "dependencies": {
+    "@carnaby/safe-fetch": "workspace:^"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/carnaby/kit.git",
+    "directory": "packages/vault"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --root ../.. --project @carnaby/vault"
+  }
+}
