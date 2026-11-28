@@ -9,8 +9,8 @@
  * exactly that address. `allowsAddress` is meant to be asked inside the socket's DNS lookup, so the address that is
  * checked is the one connected to, and a DNS answer that changes cannot lead anywhere the list does not allow. The
  * lookup does not know the port, so a name's port restriction is enforced by the caller from the URL, through
- * `listsHost`. The port of an address entry limits only URLs that name that IP literally: through DNS, such an entry
- * opens nothing.
+ * `listsHost` or `namePorts`. The port of an address entry limits only URLs that name that IP literally:
+ * through DNS, such an entry opens nothing.
  */
 import { BlockList, isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
@@ -24,6 +24,12 @@ export interface PrivateHosts {
    * An entry with a port lists the host on that port only.
    */
   listsHost(host: string, port: number): boolean;
+  /**
+   * The ports name entries list a host on: null when no name entry (exact or `*.suffix`) lists it, 'any' when one
+   * without a port does, otherwise the sorted distinct ports. Lets the caller enforce a name's ports, which the
+   * lookup cannot see.
+   */
+  namePorts(host: string): 'any' | readonly number[] | null;
   /** Whether a connection to `ip`, which `host` resolved to (or is), is allowed, whatever the port. */
   allowsAddress(host: string, ip: string): boolean;
 }
@@ -261,6 +267,16 @@ export function parsePrivateHosts(
     return names.has(name) && (port === undefined || allowsPort(names.get(name), port));
   };
 
+  const namePorts = (host: string): 'any' | readonly number[] | null => {
+    const name = canonicalName(host);
+    if (!name || canonicalIp(host) || canonicalIp(name)) return null;
+    // A wildcard entry never has a port.
+    if (suffixes.some((s) => name.endsWith(`.${s}`))) return 'any';
+    if (!names.has(name)) return null;
+    const ports = names.get(name) ?? null;
+    return ports === null ? 'any' : Object.freeze([...ports].sort((a, b) => a - b));
+  };
+
   const allowsAddress = (host: string, rawIp: string): boolean => {
     const ip = canonicalIp(rawIp);
     if (!ip || NEVER.has(ip)) return false;
@@ -275,6 +291,7 @@ export function parsePrivateHosts(
   return {
     entries: Object.freeze(entries),
     allowsAddress,
+    namePorts,
     listsHost: (host, port) => {
       const ip = canonicalIp(host);
       if (!ip) return nameListed(host, port);

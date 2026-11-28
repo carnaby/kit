@@ -43,18 +43,6 @@ function refuse(code: SafeFetchErrorCode, message: string, hop: number, host?: s
 }
 
 /**
- * Whether a name is listed only for ports other than this one, through `name:port` entries. The lookup cannot see
- * the port, so such a name is refused here; the list's canonical entries are `name` or `name:port`.
- */
-function namePorts(privateHosts: PrivateHosts, host: string): number[] {
-  const name = host.replace(/\.$/, '');
-  return privateHosts.entries.flatMap((entry) => {
-    const match = /^([^[\]:]+):(\d+)$/.exec(entry);
-    return match && match[1] === name ? [Number(match[2])] : [];
-  });
-}
-
-/**
  * The checks on a URL before any connection, and the mode of its hop. An IP literal is decided here, including the
  * port of an address entry (no DNS lookup happens for it); a name is decided by the lookup (`guardedLookup`), except
  * for the port of a `name:port` entry, which the lookup cannot see.
@@ -89,14 +77,13 @@ export function checkUrl(raw: string | URL, privateHosts: PrivateHosts | null, i
     if (otherPort) throw refuse('port_not_allowed', MESSAGES.port, index, host);
     return hop('public');
   }
-  const ports = namePorts(privateHosts, host);
-  if (!privateHosts.listsHost(host, port)) {
-    if (ports.length > 0) throw refuse('port_not_allowed', MESSAGES.port, index, host);
-    return hop(plain || otherPort ? 'lan' : 'mixed');
-  }
-  // A `name:port` entry opens https on that port to public addresses too; plain http stays on the list's addresses.
-  if (plain) return hop('lan');
-  return hop(!otherPort || ports.includes(port) ? 'mixed' : 'lan');
+  // A name listed without a port, or not by name at all, is left to the lookup. A `name:port` entry is enforced
+  // here, since the lookup cannot see the port, and opens https on that port to public addresses too; plain http
+  // stays on the list's addresses.
+  const ports = privateHosts.namePorts(host);
+  if (ports === null || ports === 'any') return hop(plain || otherPort ? 'lan' : 'mixed');
+  if (!ports.includes(port)) throw refuse('port_not_allowed', MESSAGES.port, index, host);
+  return hop(plain ? 'lan' : 'mixed');
 }
 
 /** The next hop of a redirect: never from https:// down to http://, then the same checks as the first hop. */

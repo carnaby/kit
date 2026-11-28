@@ -334,9 +334,12 @@ describe('URL checks', () => {
     expect(thrown(() => checkUrl('http://box.lan:3001/', box, 0)).host).toBe('box.lan');
     // Another entry that lists the name for every port wins over the port.
     expect(checkUrl('http://box.lan:3001/', parse('*.lan, box.lan:3000'), 0).mode).toBe('lan');
+    // ... and keeps its plain behaviour: https on another port reaches only the list's addresses.
+    expect(checkUrl('https://box.lan:3000/', parse('*.lan, box.lan:3000'), 0).mode).toBe('lan');
     const both = parse('box.lan, box.lan:8443');
-    expect(checkUrl('https://box.lan:8443/', both, 0).mode).toBe('mixed');
+    expect(checkUrl('https://box.lan:8443/', both, 0).mode).toBe('lan');
     expect(checkUrl('https://box.lan:8444/', both, 0).mode).toBe('lan');
+    expect(checkUrl('https://box.lan/', both, 0).mode).toBe('mixed');
     // An unlisted name is still left to the lookup.
     expect(checkUrl('http://other.lan:3001/', box, 0).mode).toBe('lan');
   });

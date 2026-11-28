@@ -239,3 +239,39 @@ describe('matching', () => {
     expect(parse('fd00::/8').allowsAddress('x', 'fd00:ec2::254')).toBe(false);
   });
 });
+
+describe('namePorts', () => {
+  it('is null for a host no name entry lists, including IP literals', () => {
+    const list = parse('box.lan:3000, 192.168.1.5, 10.0.0.0/8, [fd00::5]:8443');
+    expect(list.namePorts('other.lan')).toBeNull();
+    expect(list.namePorts('lan')).toBeNull();
+    expect(list.namePorts('192.168.1.5')).toBeNull();
+    expect(list.namePorts('fd00::5')).toBeNull();
+    expect(list.namePorts('[fd00::5]')).toBeNull();
+  });
+
+  it('is any for a name below a wildcard, which has no port', () => {
+    const list = parse('*.lan, box.lan:3000');
+    expect(list.namePorts('nas.lan')).toBe('any');
+    expect(list.namePorts('box.lan')).toBe('any');
+    expect(list.namePorts('lan')).toBeNull();
+  });
+
+  it('is any when an entry without a port lists the name, whatever other entries say', () => {
+    expect(parse('box.lan:8443, box.lan').namePorts('box.lan')).toBe('any');
+    expect(parse('box.lan, box.lan:8443').namePorts('box.lan')).toBe('any');
+  });
+
+  it('gives the sorted distinct ports of the name entries', () => {
+    expect(parse('box.lan:8443').namePorts('box.lan')).toEqual([8443]);
+    expect(parse('box.lan:8443, box.lan:3000, box.lan:8443').namePorts('box.lan')).toEqual([3000, 8443]);
+  });
+
+  it('normalises the host like listsHost: case, trailing dot, IDN', () => {
+    const list = parse('Box.LAN.:3000, bücher.lan:8443');
+    expect(list.namePorts('BOX.lan.')).toEqual([3000]);
+    expect(list.namePorts('box.lan')).toEqual([3000]);
+    expect(list.namePorts('bücher.lan')).toEqual([8443]);
+    expect(list.namePorts('xn--bcher-kva.lan')).toEqual([8443]);
+  });
+});
