@@ -3,7 +3,7 @@ import { describeRequestTarget, httpBindingMatches } from './binding/http.ts';
 import { describeSecretBinding } from './binding/smtp.ts';
 import type { HttpSecretBinding } from './binding/types.ts';
 import { SecretBindingError } from './errors.ts';
-import { rememberSecretValue } from './redaction.ts';
+import { rememberSecretValue, sanitize } from './redaction.ts';
 import type { SecretResolver } from './resolver.ts';
 
 /** A vault secret for `safeFetch`: resolved and checked against its binding on every hop, never cached. */
@@ -27,9 +27,10 @@ export function staticHttpCredential(options: {
 }): CredentialProvider {
   return async (url) => {
     if (!httpBindingMatches(options.binding, url.href).ok) {
+      // A redirect target can echo the value sent on an earlier hop, which is remembered by then.
       throw new SecretBindingError(
         options.ref,
-        describeRequestTarget(url.href),
+        sanitize(describeRequestTarget(url.href)),
         describeSecretBinding(options.binding),
       );
     }

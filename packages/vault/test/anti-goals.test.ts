@@ -11,6 +11,7 @@ import tls from 'node:tls';
 import { type CredentialProvider, parsePrivateHosts, SafeFetchError, safeFetch } from '@carnaby/safe-fetch';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  type AuditSink,
   type HttpSecretBinding,
   type SecretBinding,
   SecretBindingError,
@@ -99,11 +100,11 @@ function httpBinding(
 }
 
 /** A vault holding `value` under ref `api` with `binding`, and its credential provider for `safeFetch`. */
-function vaultWith(value: string, binding: SecretBinding) {
+function vaultWith(value: string, binding: SecretBinding, audit?: AuditSink<TestUse>) {
   const keyring = newKeyring();
   const row = sealRow(keyring, { ref: 'api', binding, value });
   const store = memoryStore([row]);
-  const resolver = new SecretResolver<TestUse>({ store, keyring, aadFor });
+  const resolver = new SecretResolver<TestUse>({ store, keyring, aadFor, ...(audit ? { audit } : {}) });
   const credential: CredentialProvider = vaultHttpCredential({ resolver, ref: 'api', use: USE });
   return { keyring, row, store, resolver, credential };
 }
@@ -373,12 +374,22 @@ describe('anti-goals', () => {
               return res.writeHead(302, { location: `/v1/loop?got=${encodeURIComponent(value)}` }).end();
             case '/v1/away':
               return res.writeHead(302, { location: `${foreign.origin}/v1/x?got=${value}` }).end();
+            case '/v1/echo-path':
+              // The value echoed into the path of a redirect outside the binding.
+              return res.writeHead(302, { location: `/other/${encodeURIComponent(value)}` }).end();
             default:
               return res.end('ok');
           }
         });
+        /** Every target the audit was told about, from every vault in this scenario. */
+        const denied: string[] = [];
+        const audit: AuditSink<TestUse> = {
+          async useDenied(_row, target) {
+            denied.push(target);
+          },
+        };
         const binding = httpBinding(api.origin, placement, paramName);
-        const { keyring, row, store, resolver, credential } = vaultWith(value, binding);
+        const { keyring, row, store, resolver, credential } = vaultWith(value, binding, audit);
         const options = { privateHosts: LOCAL, credentials: [credential] };
         const outputs: unknown[] = [];
         const expectFailure = async (pending: Promise<unknown>, expected: object) => {
@@ -472,13 +483,70 @@ describe('anti-goals', () => {
         );
         expect(keyring.open(row.keyId, row.sealed, aadFor(row))).toBe(value);
 
+        // A redirect whose path echoes the value: refused by the binding, for a vault and a static credential.
+        await expectFailure(safeFetch(`${api.origin}/v1/echo-path`, undefined, options), {
+          code: 'SECRET_BINDING_MISMATCH',
+        });
+        await expectFailure(
+          safeFetch(`${api.origin}/v1/echo-path`, undefined, {
+            privateHosts: LOCAL,
+            credentials: [staticHttpCredential({ ref: 'env-key', value, binding })],
+          }),
+          { code: 'SECRET_BINDING_MISMATCH' },
+        );
+
+        // A redirect whose host echoes the value. A host cannot hold this canary's punctuation, so a second
+        // canary goes to a second bound server.
+        const hostCanary = createCanary(`host-${placement}`);
+        canaries.push(hostCanary);
+        const hostValue = hostCanary.value;
+        const echoing = await fakeServer((req, res) => {
+          const to: Record<string, string> = {
+            '/v1/https': `https://${hostValue}.example.com:8443/v1/x`,
+            '/v1/http': `http://${hostValue}.example.com/v1/x`,
+            '/v1/dns': `http://${hostValue}.test:${req.socket.localPort}/v1/x`,
+          };
+          res.writeHead(302, { location: to[req.url?.split('?')[0] ?? ''] ?? '/v1/x' }).end();
+        });
+        const hostBinding = httpBinding(echoing.origin, placement, paramName);
+        const hostVault = vaultWith(hostValue, hostBinding, audit);
+        const hostStatic = staticHttpCredential({ ref: 'env-host', value: hostValue, binding: hostBinding });
+        const hostOutputs: unknown[] = [];
+        for (const path of ['/v1/https', '/v1/http']) {
+          for (const provider of [hostVault.credential, hostStatic]) {
+            const error = await failure(
+              safeFetch(`${echoing.origin}${path}`, undefined, {
+                privateHosts: LOCAL,
+                credentials: [provider],
+              }),
+            );
+            expect(error, path).toMatchObject({ code: 'SECRET_BINDING_MISMATCH' });
+            hostOutputs.push(error);
+          }
+        }
+        // Past a provider that binds nothing (the application's own), the address checks refuse the hop: the
+        // safeFetch error names its host without the value.
+        const unbound: CredentialProvider = async () => ({ placement, paramName, value: hostValue });
+        const blocked = await failure(
+          safeFetch(`${echoing.origin}/v1/dns`, undefined, {
+            privateHosts: LOCAL,
+            credentials: [unbound],
+            dnsResolver: fakeResolver(['10.0.0.5']),
+          }),
+        );
+        expect(blocked).toMatchObject({ code: 'blocked_address', hop: 1, phase: 'dns' });
+        hostOutputs.push(blocked);
+        expect(echoing.requests.filter((r) => !carries(r, hostCanary)).map((r) => r.url)).toEqual([]);
+        hostCanary.assertAbsent(...hostOutputs, ...denied);
+
         // Every request that reached the API carried the secret, so each path above had it to leak.
         expect(api.requests.length).toBeGreaterThan(0);
         expect(api.requests.filter((r) => !carries(r, canary)).map((r) => r.url)).toEqual([]);
         expect(foreign.requests).toEqual([]);
         // A log line passed through the process redaction set.
         outputs.push(sanitize(`request failed: Bearer ${value}`));
-        canary.assertAbsent(...outputs);
+        expect(denied.length).toBeGreaterThan(0);
+        canary.assertAbsent(...outputs, ...denied);
       }
     } finally {
       for (const spy of spies) spy.mockRestore();

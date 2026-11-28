@@ -9,7 +9,7 @@ import {
   SecretsDisabledError,
   SecretUnreadableError,
 } from './errors.ts';
-import { rememberSecretValue } from './redaction.ts';
+import { rememberSecretValue, sanitize } from './redaction.ts';
 
 /** One stored secret: metadata, binding and the sealed value, as one read of the application's table. */
 export interface SecretRow {
@@ -150,8 +150,13 @@ export class SecretResolver<U> {
     return value;
   }
 
+  /**
+   * The target of a redirect comes from the server's `Location`, which can echo a value sent on an earlier hop: the
+   * audit and the error get it with every remembered value redacted.
+   */
   async #deny(ref: string, row: SecretRow, target: string, use: U): Promise<SecretBindingError> {
-    await this.#audit?.useDenied(row, target, use);
-    return new SecretBindingError(ref, target, describeSecretBinding(row.binding));
+    const safe = sanitize(target);
+    await this.#audit?.useDenied(row, safe, use);
+    return new SecretBindingError(ref, safe, describeSecretBinding(row.binding));
   }
 }

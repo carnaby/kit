@@ -265,6 +265,8 @@ export function secretStore(query: Query, enabled: boolean): SecretStore<Use> {
 
 `SecretStore.recordUse` and `AuditSink.useDenied` receive the whole row. Persist its `id`, `ref` and your use context,
 never `row.sealed`. `useDenied` also gets the `target` that was refused (origin and path, no query); for an SMTP secret it is `smtp://user@host:port`.
+A redirect target comes from the server, which may echo a secret in it, so every value in the redaction set is
+replaced in `target` (see "Redaction"), here and in `SecretBindingError`.
 
 ## Using a secret
 
