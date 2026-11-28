@@ -22,6 +22,8 @@ export interface SmtpSecretBinding {
 export type SecretBinding = HttpSecretBinding | SmtpSecretBinding;
 
 export const SECRET_VALUE_MAX = 4096;
+/** Shortest value accepted for an HTTP secret. SMTP passwords are user-chosen and only need to be non-empty. */
+export const SECRET_VALUE_MIN_HTTP = 8;
 export const SECRET_PATH_PREFIX_MAX = 200;
 
 export type BindingInputIssue =

@@ -12,6 +12,7 @@ export {
   type HttpSecretBinding,
   SECRET_PATH_PREFIX_MAX,
   SECRET_VALUE_MAX,
+  SECRET_VALUE_MIN_HTTP,
   type SecretBinding,
   SecretBindingInputError,
   type SecretPlacement,

@@ -7,6 +7,7 @@ import {
   parseHttpBindingUrl,
   SECRET_PATH_PREFIX_MAX,
   SECRET_VALUE_MAX,
+  SECRET_VALUE_MIN_HTTP,
   SecretBindingInputError,
   type SmtpSecretBinding,
   secretParamIssue,
@@ -36,7 +37,7 @@ describe('secret parameter and value rules', () => {
     const secret = 'Bearer abc-123-very-secret';
     expect(secretValueIssue(secret, { kind: 'http', placement: 'bearer' })).toBe('value_bearer_prefix');
     expect(secretValueIssue('bearer xyz', { kind: 'http', placement: 'bearer' })).toBe('value_bearer_prefix');
-    expect(secretValueIssue('Bearer', { kind: 'http', placement: 'bearer' })).toBeNull();
+    expect(secretValueIssue('Bearer-token-1', { kind: 'http', placement: 'bearer' })).toBeNull();
     expect(secretValueIssue('Bearer xyz', { kind: 'http', placement: 'header' })).toBeNull();
     expect(secretValueIssue('', { kind: 'smtp' })).toBe('value_empty');
     expect(secretValueIssue('x'.repeat(SECRET_VALUE_MAX + 1), { kind: 'smtp' })).toBe('value_too_long');
@@ -45,10 +46,28 @@ describe('secret parameter and value rules', () => {
     expect(secretValueIssue('del\u007fchar', { kind: 'smtp' })).toBe('value_control_chars');
     expect(secretValueIssue('tab\there', { kind: 'http', placement: 'header' })).toBe('value_control_chars');
     expect(secretValueIssue('heslo-ľščť', { kind: 'smtp' })).toBeNull();
-    expect(secretValueIssue('ľščť', { kind: 'http', placement: 'query' })).toBe('value_not_printable_ascii');
-    expect(secretValueIssue('ľščť', { kind: 'http', placement: 'header' })).toBe('value_not_printable_ascii');
+    expect(secretValueIssue('ľščťľščť', { kind: 'http', placement: 'query' })).toBe(
+      'value_not_printable_ascii',
+    );
+    expect(secretValueIssue('ľščťľščť', { kind: 'http', placement: 'header' })).toBe(
+      'value_not_printable_ascii',
+    );
     expect(secretValueIssue('a+b/c=d%e', { kind: 'http', placement: 'query' })).toBeNull();
-    expect(secretValueIssue('x', { kind: 'http', placement: 'header' })).toBeNull();
+    expect(
+      secretValueIssue('x'.repeat(SECRET_VALUE_MIN_HTTP), { kind: 'http', placement: 'header' }),
+    ).toBeNull();
+    // HTTP values need at least 8 characters; SMTP passwords only need to be non-empty.
+    for (const placement of ['bearer', 'header', 'query'] as const) {
+      expect(secretValueIssue('x'.repeat(SECRET_VALUE_MIN_HTTP - 1), { kind: 'http', placement })).toBe(
+        'value_too_short',
+      );
+      expect(secretValueIssue('', { kind: 'http', placement })).toBe('value_empty');
+    }
+    expect(secretValueIssue('x', { kind: 'smtp' })).toBeNull();
+    // Too short is reported before the content checks.
+    expect(secretValueIssue('a\nb', { kind: 'http', placement: 'header' })).toBe('value_too_short');
+    expect(secretValueIssue('bearer x', { kind: 'http', placement: 'bearer' })).toBe('value_bearer_prefix');
+    expect(secretValueIssue('bearer ', { kind: 'http', placement: 'bearer' })).toBe('value_too_short');
   });
 
   it('rejects reserved or malformed header and query names', () => {

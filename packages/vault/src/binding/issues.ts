@@ -1,5 +1,5 @@
 import { hasControlCharacter } from './path.ts';
-import { SECRET_VALUE_MAX, type SecretPlacement } from './types.ts';
+import { SECRET_VALUE_MAX, SECRET_VALUE_MIN_HTTP, type SecretPlacement } from './types.ts';
 
 export type ParamIssue =
   | 'param_not_allowed'
@@ -11,6 +11,7 @@ export type ParamIssue =
 export type ValueIssue =
   | 'value_empty'
   | 'value_too_long'
+  | 'value_too_short'
   | 'value_control_chars'
   | 'value_not_printable_ascii'
   | 'value_bearer_prefix';
@@ -78,6 +79,9 @@ export function secretValueIssue(
   }
   if (value.length > SECRET_VALUE_MAX) {
     return 'value_too_long';
+  }
+  if (target.kind === 'http' && value.length < SECRET_VALUE_MIN_HTTP) {
+    return 'value_too_short';
   }
   if (hasControlCharacter(value)) {
     return 'value_control_chars';
