@@ -26,7 +26,7 @@ function hasControlCharacter(value: string): boolean {
  * AAD of a vault row: copying a sealed value to another row or binding makes it unreadable. Fields are joined with
  * `\n`: label, id, [owner], ref, kind, origin, pathPrefix, placement, paramName, smtpHost, smtpPort, smtpUser; the
  * other kind's fields are empty. Without an owner the layout matches the reference implementation byte for byte.
- * A field with a control character is refused, so no value can shift the others.
+ * A field with a control character or a lone surrogate is refused, so no value can shift or alias the others.
  */
 export function secretRowAad({ label, id, ref, owner, binding }: SecretRowAadFields): string {
   let bindingFields: string[];
@@ -49,6 +49,10 @@ export function secretRowAad({ label, id, ref, owner, binding }: SecretRowAadFie
   for (const field of fields) {
     if (hasControlCharacter(field)) {
       throw new TypeError('AAD field contains a control character');
+    }
+    // A lone surrogate is encoded as U+FFFD, so two different fields could give the same AAD bytes.
+    if (!field.isWellFormed()) {
+      throw new TypeError('AAD field is not well-formed Unicode');
     }
   }
   return fields.join('\n');

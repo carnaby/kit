@@ -288,6 +288,36 @@ describe('secretRowAad', () => {
     expect((caught as Error).message).toBe('AAD field contains a control character');
   });
 
+  it.each([
+    ['high', 'label', { label: 'l\uD800' }],
+    ['high', 'id', { id: 'i\uD800d' }],
+    ['low', 'id', { id: 'i\uDC00d' }],
+    ['high', 'ref', { ref: 'k\uDBFF' }],
+    ['low', 'ref', { ref: '\uDFFFk' }],
+    ['high', 'owner', { owner: 'u\uD83D' }],
+    ['low', 'owner', { owner: 'u\uDE00' }],
+    ['high', 'smtp user', { binding: { ...SMTP, user: 'robot\uD800@example.com' } }],
+    ['low', 'smtp user', { binding: { ...SMTP, user: 'robot\uDC00@example.com' } }],
+  ] as const)('refuses a lone %s surrogate in the %s field without quoting it', (_half, _name, patch) => {
+    const fields = { label: 'l', id: 'i', ref: 'k', binding: HTTP as SecretBinding, ...patch };
+    let caught: unknown;
+    try {
+      secretRowAad(fields);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toBe('AAD field is not well-formed Unicode');
+  });
+
+  it('accepts a well-formed surrogate pair and keeps distinct lone surrogates from colliding', () => {
+    const base = { label: 'l', id: 'i', binding: HTTP };
+    expect(secretRowAad({ ...base, ref: 'k😀' }).split('\n')[2]).toBe('k\u{1F600}');
+    // Both would encode to the same UTF-8 bytes (U+FFFD); refusing them keeps the AAD injective.
+    expect(() => secretRowAad({ ...base, ref: 'a\uD800' })).toThrow(TypeError);
+    expect(() => secretRowAad({ ...base, ref: 'a\uDBFF' })).toThrow(TypeError);
+  });
+
   it('refuses an unknown binding kind', () => {
     const binding = { ...HTTP, kind: 'ftp' } as unknown as SecretBinding;
     expect(() => secretRowAad({ label: 'l', id: 'i', ref: 'k', binding })).toThrow(TypeError);
