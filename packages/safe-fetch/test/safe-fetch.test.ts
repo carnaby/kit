@@ -620,7 +620,8 @@ describe('address checks on the connection', () => {
     const error = await failure(
       safeFetch(`${server.origin}/x`, undefined, {
         privateHosts: LOCAL,
-        dnsResolver: fakeResolver(['192.168.1.5']),
+        // Loopback the list does not cover (it admits 127.0.0.1 only), so even a broken guard stays on this machine.
+        dnsResolver: fakeResolver(['127.0.0.2']),
       }),
     );
     expect(error).toMatchObject({ code: 'blocked_address', hop: 1, phase: 'dns', host: 'evil.example' });
