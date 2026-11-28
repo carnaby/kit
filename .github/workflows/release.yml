@@ -1,8 +1,10 @@
 # Releases with Changesets. A push to main opens (or updates) a "Version Packages" pull request; merging it publishes
 # the packages to npm through trusted publishing (OIDC): no npm token is stored in this repository.
 #
-# The first release of a new package is manual (npm publish by the maintainer): a trusted publisher can be configured
-# for a package only after it exists on npm. Add it in the package's npm settings once the first version is out.
+# The first release of a new package is manual: a trusted publisher can be configured for a package only after it
+# exists on npm. Run `pnpm changeset version`, commit, `pnpm build`, then `pnpm changeset publish` (a plain `npm publish`
+# would ship `workspace:^` dependencies). Then add the trusted publisher in the package's npm settings.
+# The repository setting "Allow GitHub Actions to create and approve pull requests" must be on for the version PR.
 
 name: Release
 
@@ -29,8 +31,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+      - uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
-          publish-script: pnpm changeset publish
+          publish: pnpm changeset publish
         env:
           NPM_CONFIG_PROVENANCE: true

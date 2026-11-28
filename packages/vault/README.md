@@ -9,7 +9,7 @@ else.
 - The binding (where it may go, and how it is attached) is immutable. It is part of the encryption's associated data
   (AAD), so a row copied to another id, reference, owner or binding no longer opens.
 - Every use is checked on every hop of a request, redirects included, through
-  [`@carnaby/safe-fetch`](../safe-fetch/README.md).
+  [`@carnaby/safe-fetch`](https://github.com/carnaby/kit/tree/main/packages/safe-fetch).
 - Every decrypted value joins a process-wide set that `sanitize` removes from logs and error texts.
 
 The package is storage-agnostic: you implement a small `SecretStore` over your own table. Node 24 or newer, ESM only.
@@ -53,7 +53,7 @@ console.log(keyring === null ? 'vault is off' : `current key ${keyring.currentKe
 ```
 
 `keyIdLabel` names the key in your database (`key_id` is the first 16 hex digits of a hash of the label and the
-key). Keep the label stable: it is stored with every row.
+key). Keep the label stable: the label itself is not stored, but the key id derived from it is, with every row.
 
 ## The stored row and its AAD
 
@@ -97,7 +97,7 @@ console.log(keyId, sealed.startsWith('v2.'));
 The binding module checks what a user typed. `parseHttpBindingUrl` returns the origin and a path prefix ending in `/`,
 and refuses a URL with credentials, a query, a fragment, a path a server could read differently, or plain `http://`
 (unless you allow that host in `allowPlainHttp`). `secretParamIssue` and `secretValueIssue` return a code, never the
-value. An HTTP value needs at least 8 characters (`SECRET_VALUE_MIN_HTTP`); an SMTP password only has to be non-empty.
+value. An HTTP value needs at least 8 characters (`SECRET_VALUE_MIN_HTTP`); an SMTP password has to be non-empty, at most 4096 characters, and free of control characters.
 
 ```ts
 import {
@@ -133,8 +133,8 @@ An SMTP secret is bound with `{ kind: 'smtp', host, port, user }` and checked wi
 
 ## Storage
 
-You provide the table and the `SecretStore`. Sample tables, with one `CHECK` that keeps the binding columns
-consistent with `kind`:
+You provide the table and the `SecretStore`. Sample tables, with one `CHECK` per kind that keeps the binding
+columns consistent with `kind`:
 
 ### PostgreSQL
 
@@ -264,7 +264,7 @@ export function secretStore(query: Query, enabled: boolean): SecretStore<Use> {
 ```
 
 `SecretStore.recordUse` and `AuditSink.useDenied` receive the whole row. Persist its `id`, `ref` and your use context,
-never `row.sealed`. `useDenied` also gets the `target` that was refused (origin and path, no query).
+never `row.sealed`. `useDenied` also gets the `target` that was refused (origin and path, no query); for an SMTP secret it is `smtp://user@host:port`.
 
 ## Using a secret
 
@@ -338,7 +338,7 @@ reseal the rows. `rekeyRows` is pure: it opens each row sealed under an older ke
 under the same AAD. It returns what to write back and the ids it could not open (unknown key, damaged ciphertext or a
 changed AAD).
 
-Do the read and the write in **one transaction**, and lock the rows you read (`SELECT ... FOR UPDATE` on PostgreSQL), so
+Do the read and the write in **one transaction**, and lock the rows you read (`SELECT ... FOR UPDATE` on PostgreSQL; on SQLite start the transaction with `BEGIN IMMEDIATE`), so
 a secret replaced meanwhile is not overwritten with a stale value.
 
 ```ts
@@ -485,8 +485,8 @@ await other.close();
 ### Contributing
 
 `pnpm test` runs every test of the repository. The tests start servers on `127.0.0.1`. The TLS key and certificate in
-`packages/vault/test/fixtures/` are committed on purpose: they are a throwaway pair for `CN=127.0.0.1`, used only by
-the tests and protecting nothing.
+`packages/vault/test/fixtures/` are committed on purpose: they are a throwaway pair for `CN=127.0.0.1`. The file
+`sealed-v2.json` there holds two random test keys as well. All of it is test-only and protects nothing.
 
 ## What it does not do
 

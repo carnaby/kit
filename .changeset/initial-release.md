@@ -1,5 +1,4 @@
 ---
-
 '@carnaby/safe-fetch': minor
 '@carnaby/vault': minor
 ---

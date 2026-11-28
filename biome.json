@@ -8,6 +8,8 @@
       "!docs",
       "!CLAUDE.md",
       "!.superpowers",
+      "!.changeset",
+      "!**/CHANGELOG.md",
       "!pnpm-lock.yaml",
       "!**/coverage"
     ]

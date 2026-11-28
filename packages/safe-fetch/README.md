@@ -6,8 +6,8 @@ or the machine itself.
 
 - Every hop is checked: the URL before any connection, and the IP address inside the socket's DNS lookup, so the
   address that is validated is the address that is connected to (no DNS-rebinding window).
-- Redirects are followed by hand, at most 3, and each one goes through the same checks. A request with a body is
-  never redirected.
+- Redirects are followed by hand, at most 3, and each one goes through the same checks. Only `GET` and `HEAD` follow
+  redirects; any other method gets `redirect_rejected`.
 - By default only public addresses over `https://` on port 443 can be reached. A short allowlist (`parsePrivateHosts`)
   opens named hosts, addresses or ranges on your own network.
 - Credentials are attached per hop, only to hops your code accepts, and any echo of them is redacted from the
@@ -81,8 +81,11 @@ Rules worth knowing:
 
 - Write bare entries: no `http://`, no user name. A range or a wildcard cannot carry a port.
 - A **name** entry trusts that name's DNS answers only into the ordinary LAN ranges: `10.0.0.0/8`, `172.16.0.0/12`,
-  `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. A name never reaches loopback, link-local or a cloud metadata
+  `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. A name never reaches a link-local or a cloud metadata
   address, however it resolves.
+- An **address or range** entry opens its addresses to every host name that resolves into them, listed or not,
+  including a public name an attacker controls. List loopback or another sensitive address only if no
+  user-supplied URL can reach it.
 - `localhost` is refused as a name. To reach the machine itself, list `127.0.0.1` (and `::1`).
 - A cloud metadata address (such as `169.254.169.254`) opens only through an entry that names exactly that address,
   never through a range that covers it.
@@ -107,7 +110,10 @@ lookup accepts.
 | `mixed`  | A name over `https` on port 443, or on the port of a `name:port` entry. | Each address is public or allowed by the list.                                                               |
 | `lan`    | Plain `http`, another port, or an IP literal that the list covers.      | Each address must be allowed by the list. Plain http never reaches a public address the list does not cover. |
 
-A request that fails the mode's rules stops with `blocked_address`, `plain_http_not_allowed` or `port_not_allowed`.
+Without an allowlist, or for an IP literal the list does not cover, plain `http` and other ports stop at the URL check
+(`plain_http_not_allowed`, `port_not_allowed`). With an allowlist, a name that is not listed over `http` or on another
+port runs in `lan` mode: it connects only if it resolves to an address the list allows, otherwise it fails with
+`blocked_address` in phase `dns`. A name listed only with other ports gets `port_not_allowed`.
 
 ## Credentials
 
@@ -143,7 +149,7 @@ each hop asks its providers again.
 The values a request sent are redacted from the response (headers, status text and body) in the spellings a server
 is likely to echo them: as they are, URL-encoded, JSON-escaped and as base64. A partial echo and any other
 transformation (a hash, hex, a value split across fields) is not caught. The companion package
-[`@carnaby/vault`](../vault/README.md) provides providers that read encrypted secrets bound to their target.
+[`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers that read encrypted secrets bound to their target.
 
 ## The final URL
 
@@ -202,20 +208,20 @@ Every failure of the request itself is a `SafeFetchError` with a `code`, a gener
 No error carries a URL path, a query, a `cause` or a secret, so it is safe to log. The caller's own abort reason is
 not kept either.
 
-| Code                     | Meaning                                                                                                   |
-| ------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `invalid_url`            | Not a URL, not `http(s)`, a URL with a user name or password, or a `Request` passed to `createSafeFetch`. |
-| `plain_http_not_allowed` | `http://` to a host the allowlist does not list (or no allowlist).                                        |
-| `port_not_allowed`       | A port other than 443 for a host not listed with that port.                                               |
-| `blocked_address`        | The address, literal or resolved, is private, local or not allowed by the list.                           |
-| `redirect_rejected`      | A bad `Location`, a redirect from `https` to `http`, or a redirect of a request with a body.              |
-| `too_many_redirects`     | More redirects than `maxRedirects`.                                                                       |
-| `too_large`              | The body is over `maxBytes` (`strict`).                                                                   |
-| `timeout`                | `timeoutMs` ran out.                                                                                      |
-| `aborted`                | Your `AbortSignal` fired.                                                                                 |
-| `connect_failed`         | No connection was opened (refused, no such host, unreachable). Nothing reached the server.                |
-| `connection_lost`        | The connection opened and then broke. The request may have reached the server.                            |
-| `failed`                 | Any other failure.                                                                                        |
+| Code                     | Meaning                                                                                                                            |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_url`            | Not a URL, not `http(s)`, a URL with a user name or password, or a `Request` passed to `createSafeFetch`.                          |
+| `plain_http_not_allowed` | `http://` without an allowlist, or to an IP literal the list does not cover.                                                       |
+| `port_not_allowed`       | A port other than 443 without an allowlist, for an IP literal the list does not cover, or for a name listed only with other ports. |
+| `blocked_address`        | The address, literal or resolved, is private, local or not allowed by the list.                                                    |
+| `redirect_rejected`      | A bad `Location`, a redirect from `https` to `http`, or a redirect of a request that is not `GET` or `HEAD`.                       |
+| `too_many_redirects`     | More redirects than `maxRedirects`.                                                                                                |
+| `too_large`              | The body is over `maxBytes` (`strict`).                                                                                            |
+| `timeout`                | `timeoutMs` ran out.                                                                                                               |
+| `aborted`                | Your `AbortSignal` fired.                                                                                                          |
+| `connect_failed`         | No connection was opened (refused, no such host, unreachable). Nothing reached the server.                                         |
+| `connection_lost`        | The connection opened and then broke. The request may have reached the server.                                                     |
+| `failed`                 | Any other failure.                                                                                                                 |
 
 Errors thrown by your own `beforeHop` or credential providers are not wrapped.
 
