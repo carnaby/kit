@@ -20,6 +20,7 @@ export {
   SecretUnreadableError,
 } from './errors.ts';
 export { getResolvedSecretValues, rememberSecretValue, sanitize } from './redaction.ts';
+export { type RekeyResult, rekeyRows } from './rekey.ts';
 export {
   type AuditSink,
   SecretResolver,
