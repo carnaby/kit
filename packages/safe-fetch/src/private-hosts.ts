@@ -8,7 +8,9 @@
  * range opens only through an address entry that covers it, and a cloud metadata address only through an entry naming
  * exactly that address. `allowsAddress` is meant to be asked inside the socket's DNS lookup, so the address that is
  * checked is the one connected to, and a DNS answer that changes cannot lead anywhere the list does not allow. The
- * lookup does not know the port, so a port restriction is decided by `listsHost`, from the URL.
+ * lookup does not know the port, so a name's port restriction is enforced by the caller from the URL, through
+ * `listsHost`. The port of an address entry limits only URLs that name that IP literally: through DNS, such an entry
+ * opens nothing.
  */
 import { BlockList, isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
@@ -154,10 +156,8 @@ export function parsePrivateHosts(
   const suffixes: string[] = [];
   /** Addresses an entry names exactly, with the ports it allows. */
   const exact = new Map<string, Ports>();
-  /** Every address an entry opens, whatever the port. */
+  /** Every address an entry without a port opens: ranges and exact addresses. */
   const ranges = new Ranges();
-  /** Addresses covered by a range entry, which has no port. */
-  const rangesAnyPort = new Ranges();
   const entries: string[] = [];
   const refuse = (item: string, why: string) => new PrivateHostsError(`${envName} entry "${item}" ${why}`);
   const thisMachine =
@@ -212,7 +212,6 @@ export function parsePrivateHosts(
           'is not a host address range: it starts where nothing ever connects (unspecified, multicast)',
         );
       ranges.addSubnet(network, prefix);
-      rangesAnyPort.addSubnet(network, prefix);
       entries.push(`${network}/${prefix}`);
       continue;
     }
@@ -222,7 +221,7 @@ export function parsePrivateHosts(
       if (NEVER.has(ip))
         throw refuse(item, 'is not a host address; to reach this machine, list 127.0.0.1 or ::1');
       addPort(exact, ip, port);
-      ranges.addAddress(ip);
+      if (port === null) ranges.addAddress(ip);
       entries.push(port !== null && isIP(ip) === 6 ? `[${ip}]${portSuffix}` : `${ip}${portSuffix}`);
       continue;
     }
@@ -265,8 +264,11 @@ export function parsePrivateHosts(
   const allowsAddress = (host: string, rawIp: string): boolean => {
     const ip = canonicalIp(rawIp);
     if (!ip || NEVER.has(ip)) return false;
-    if (METADATA_ADDRESSES.has(ip)) return exact.has(ip);
-    if (ranges.has(ip)) return true;
+    // An exact entry with a port counts only for a URL naming that IP literally: `listsHost` has checked the port and
+    // no DNS lookup happens. For a name the lookup cannot tell the port, so such an entry must not open the address.
+    const literal = canonicalIp(host) === ip;
+    if (METADATA_ADDRESSES.has(ip)) return exact.get(ip) === null || (exact.has(ip) && literal);
+    if (ranges.has(ip) || (literal && exact.has(ip))) return true;
     return nameListed(host) && LAN.has(ip);
   };
 
@@ -279,7 +281,7 @@ export function parsePrivateHosts(
       if (!allowsAddress(ip, ip)) return false;
       // A metadata address is opened only by an entry naming it; a range that covers it does not.
       if (METADATA_ADDRESSES.has(ip)) return allowsPort(exact.get(ip), port);
-      return rangesAnyPort.has(ip) || allowsPort(exact.get(ip), port);
+      return ranges.has(ip) || allowsPort(exact.get(ip), port);
     },
   };
 }

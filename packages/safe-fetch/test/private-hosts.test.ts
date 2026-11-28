@@ -100,6 +100,21 @@ describe('ports', () => {
     expect(hosts.listsHost('169.254.169.254', 8080)).toBe(true);
     expect(hosts.listsHost('169.254.169.254', 80)).toBe(false);
     expect(hosts.listsHost('169.254.1.1', 80)).toBe(true);
+    expect(hosts.allowsAddress('169.254.169.254', '169.254.169.254')).toBe(true);
+    expect(hosts.allowsAddress('attacker.example', '169.254.169.254')).toBe(false);
+    expect(hosts.allowsAddress('box.lan', '169.254.169.254')).toBe(false);
+  });
+
+  it('opens an address entry with a port only for a URL naming that address', () => {
+    const hosts = parsePrivateHosts('192.168.1.20:8080, 169.254.169.254:8080, 127.0.0.1:9000, box.lan:3000')!;
+    for (const ip of ['192.168.1.20', '169.254.169.254', '127.0.0.1'])
+      expect(hosts.allowsAddress('attacker.example', ip), ip).toBe(false);
+    expect(hosts.allowsAddress('box.lan', '127.0.0.1')).toBe(false);
+    expect(hosts.allowsAddress('192.168.1.20', '192.168.1.20')).toBe(true);
+    expect(hosts.listsHost('192.168.1.20', 8080)).toBe(true);
+    expect(hosts.listsHost('192.168.1.20', 80)).toBe(false);
+    expect(parsePrivateHosts('box.lan, 127.0.0.1:9000')!.allowsAddress('box.lan', '127.0.0.1')).toBe(false);
+    expect(parsePrivateHosts('box.lan, 127.0.0.1')!.allowsAddress('box.lan', '127.0.0.1')).toBe(true);
   });
 
   it('checks the address of a name regardless of the port, which the lookup does not know', () => {
