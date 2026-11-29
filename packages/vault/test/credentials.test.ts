@@ -13,6 +13,7 @@ import {
 } from '../src/index.ts';
 import {
   aadFor,
+  hopAt,
   memoryAudit,
   memoryStore,
   newKeyring,
@@ -68,8 +69,10 @@ describe('vault credential providers', () => {
       ref: 'monitor-token',
       use,
     });
-    expect((await vault(new URL('https://status.example/summary.json'))).value).toBe('vault-tok');
-    expect((await vault(new URL('https://status.example/summary.json?page=2'))).value).toBe('vault-tok');
+    expect((await vault(new URL('https://status.example/summary.json'), hopAt(0))).value).toBe('vault-tok');
+    expect((await vault(new URL('https://status.example/summary.json?page=2'), hopAt(0))).value).toBe(
+      'vault-tok',
+    );
     expect(calls).toEqual([
       ['monitor-token', 'https://status.example/summary.json', use],
       ['monitor-token', 'https://status.example/summary.json?page=2', use],
@@ -88,7 +91,7 @@ describe('vault credential providers', () => {
       ref: 'missing-token',
       use: {},
     });
-    expect(await rejection(missing(new URL('https://f.example/')))).toBe(missingError);
+    expect(await rejection(missing(new URL('https://f.example/'), hopAt(0)))).toBe(missingError);
 
     const deniedError = new SecretBindingError('monitor-token', 'https://x.example/', 'y');
     const denied = vaultHttpCredential({
@@ -100,7 +103,7 @@ describe('vault credential providers', () => {
       ref: 'monitor-token',
       use: {},
     });
-    expect(await rejection(denied(new URL('https://status.example/')))).toBe(deniedError);
+    expect(await rejection(denied(new URL('https://status.example/'), hopAt(0)))).toBe(deniedError);
 
     const keyring = newKeyring();
     const row = sealRow(keyring, { ref: 'monitor-token', binding: MONITOR, value: 'provider-value-01' });
@@ -109,7 +112,9 @@ describe('vault credential providers', () => {
       ref: 'monitor-token',
       use: { client: 'monitor' },
     });
-    await expect(disabled(new URL('https://status.example/x'))).rejects.toBeInstanceOf(SecretsDisabledError);
+    await expect(disabled(new URL('https://status.example/x'), hopAt(0))).rejects.toBeInstanceOf(
+      SecretsDisabledError,
+    );
   });
 
   it('guards hops through checkHttpUse', async () => {
@@ -124,7 +129,7 @@ describe('vault credential providers', () => {
       ref: 'llm-api-key',
       use,
     });
-    await guard(new URL('https://api.example.com/v1/chat/completions'));
+    await guard(new URL('https://api.example.com/v1/chat/completions'), hopAt(0));
     expect(calls).toEqual(['llm-api-key https://api.example.com/v1/chat/completions llm']);
   });
 
@@ -134,14 +139,14 @@ describe('vault credential providers', () => {
       value: 'static-value-0001',
       binding: MONITOR,
     });
-    expect(await provider(new URL('https://status.example/summary.json'))).toEqual({
+    expect(await provider(new URL('https://status.example/summary.json'), hopAt(0))).toEqual({
       placement: 'header',
       paramName: 'X-Monitor-Token',
       value: 'static-value-0001',
     });
     expect(getResolvedSecretValues()).toContain('static-value-0001');
 
-    const error = await rejection(provider(new URL('https://other.example/summary.json?token=1')));
+    const error = await rejection(provider(new URL('https://other.example/summary.json?token=1'), hopAt(0)));
     expect(error).toBeInstanceOf(SecretBindingError);
     const e = error as SecretBindingError;
     expect(e.ref).toBe('legacy-token');
@@ -157,7 +162,9 @@ describe('vault credential providers', () => {
       value: 'never-sent-value-1',
       binding: MONITOR,
     });
-    await expect(provider(new URL('https://other.example/'))).rejects.toBeInstanceOf(SecretBindingError);
+    await expect(provider(new URL('https://other.example/'), hopAt(0))).rejects.toBeInstanceOf(
+      SecretBindingError,
+    );
     expect(getResolvedSecretValues()).not.toContain('never-sent-value-1');
   });
 

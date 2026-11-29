@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { HopContext } from '@carnaby/safe-fetch';
 import { Keyring, type SecretBinding, type SecretRow, type SecretStore, secretRowAad } from '../src/index.ts';
 
 export const LABEL = 'app-secret-v1';
@@ -114,4 +115,9 @@ export async function startServer(
         server.close(() => done());
       }),
   };
+}
+
+/** A hop context for calling a provider or guard directly: the redactor changes nothing unless one is given. */
+export function hopAt(index: number, redact: (text: string) => string = (text) => text): HopContext {
+  return { index, redact };
 }

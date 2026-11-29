@@ -997,3 +997,88 @@ describe('codes in lan mode', () => {
     });
   });
 });
+
+describe('hop context and redactValues', () => {
+  it('passes each hook the hop index and a redactor of values sent earlier in this request', async () => {
+    const value = 'provider-value-0001';
+    const b = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+    const a = await startServer((_req, res) => {
+      res.writeHead(302, { location: `${b.origin}/${value}/next` });
+      res.end();
+    });
+    const guardSeen: Array<[number, string]> = [];
+    const providerSeen: Array<[number, string]> = [];
+    const guardContexts = new Set<unknown>();
+    const res = await safeFetch(`${a.origin}/${value}/start`, undefined, {
+      privateHosts: LOCAL,
+      beforeHop: async (url, hop) => {
+        guardContexts.add(hop);
+        guardSeen.push([hop.index, hop.redact(url.pathname)]);
+      },
+      credentials: [
+        async (url, hop) => {
+          providerSeen.push([hop.index, hop.redact(url.pathname)]);
+          return { placement: 'bearer', paramName: null, value };
+        },
+      ],
+    });
+    expect(res.status).toBe(200);
+    expect(guardSeen).toEqual([
+      [0, `/${value}/start`],
+      [1, '/[REDACTED]/next'],
+    ]);
+    expect(providerSeen).toEqual(guardSeen);
+    expect(guardContexts.size).toBe(2);
+  });
+
+  it('redacts redactValues from the response, error hosts and hook redactors', async () => {
+    const own = 'caller-own-key-1';
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, `status ${own}`, { 'content-type': 'text/plain', 'x-echo': `key=${own}` });
+      res.end(`body ${own}`);
+    });
+    let hookText = '';
+    const res = await safeFetch(`${server.origin}/`, undefined, {
+      privateHosts: LOCAL,
+      redactValues: [own],
+      beforeHop: async (_url, hop) => {
+        hookText = hop.redact(`x ${own}`);
+      },
+    });
+    expect(await res.text()).toBe('body [REDACTED]');
+    expect(res.headers.get('x-echo')).toBe('key=[REDACTED]');
+    expect(res.statusText).not.toContain(own);
+    expect(hookText).toBe('x [REDACTED]');
+
+    const redirecting = await startServer((_req, res) => {
+      res.writeHead(302, { location: `http://${own}.test:8080/` });
+      res.end();
+    });
+    const error = await failure(
+      safeFetch(`${redirecting.origin}/`, undefined, {
+        privateHosts: LOCAL,
+        redactValues: [own],
+        dnsResolver: fakeResolver(['127.0.0.2']),
+      }),
+    );
+    expect(error).toMatchObject({ code: 'blocked_address', hop: 1, host: '[REDACTED].test' });
+  });
+
+  it('ignores an empty redactValues entry and a duplicate of a provider value', async () => {
+    const dup = 'dup-value-0001';
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('plain text and echo dup-value-0001');
+    });
+    const res = await safeFetch(`${server.origin}/`, undefined, {
+      privateHosts: LOCAL,
+      redactValues: ['', dup],
+      credentials: [async () => ({ placement: 'bearer', paramName: null, value: dup })],
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('plain text and echo [REDACTED]');
+  });
+});

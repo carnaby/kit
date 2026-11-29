@@ -17,6 +17,7 @@ export type {
   AttachableCredential,
   CredentialProvider,
   DnsResolver,
+  HopContext,
   HopGuard,
   SecretPlacement,
 } from './types.ts';

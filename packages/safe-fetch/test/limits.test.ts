@@ -791,7 +791,7 @@ describe('error bodies', () => {
     });
     const res = await safeFetch(`${server.origin}/big`, undefined, { privateHosts: LOCAL });
     expect(res.status).toBe(500);
-    expect((await res.arrayBuffer()).byteLength).toBeLessThanOrEqual(64 * 1024);
+    expect((await res.arrayBuffer()).byteLength).toBe(64 * 1024);
   });
 
   it('keeps the status of a strict error body that is slower than the request limit', async () => {

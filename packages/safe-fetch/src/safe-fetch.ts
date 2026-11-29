@@ -18,7 +18,7 @@ import {
   STRICT_MAX_BYTES,
   STRICT_TIMEOUT_MS,
 } from './response.ts';
-import type { AttachableCredential, CredentialProvider, DnsResolver, HopGuard } from './types.ts';
+import type { AttachableCredential, CredentialProvider, DnsResolver, HopContext, HopGuard } from './types.ts';
 
 /** Like native fetch: the caller's own credentials never follow a redirect to another origin. */
 const CROSS_ORIGIN_DROPPED_HEADERS = ['authorization', 'cookie', 'proxy-authorization'] as const;
@@ -39,12 +39,23 @@ export interface SafeFetchOptions {
   /**
    * `strict` (the default): at most 5 MB and 10 s (both only lowerable), the body read and redacted of echoed
    * credential values. `streaming`: a 2xx body is streamed as it is (no cap, no redaction, no timeout unless
-   * `timeoutMs` sets one); any other body is read up to 64 kB and redacted, within 10 s when `timeoutMs` is not
-   * set. The address checks, redirects, error rewriting and header redaction are the same in both.
+   * `timeoutMs` sets one). In both, a body outside 2xx is redacted first and then cut to 64 kB (in `strict` to
+   * `min(maxBytes, 64 kB)`), read within 10 s when `timeoutMs` is not set; when reading it times out or the
+   * connection drops, the response keeps its status and redacted headers with an empty body, while a caller's abort
+   * stays `aborted`. The address checks, redirects, error rewriting and header redaction are the same in both.
    */
   limits?: 'strict' | 'streaming';
-  /** `strict` only: at most 5 MB (the default); a higher value is capped. */
+  /**
+   * `strict` only: at most 5 MB (the default); a higher value is capped. It also bounds an error body, which is cut
+   * to `min(maxBytes, 64 kB)`.
+   */
   maxBytes?: number;
+  /**
+   * Values the caller holds itself (an API key set in a header, say) that are redacted like the credentials sent by
+   * providers: from the response, from the host of a redirect hop's error and in `HopContext.redact`. Empty entries
+   * are ignored.
+   */
+  redactValues?: readonly string[];
   /** For the whole request, body included. `strict`: at most 10 s (the default); a higher value is capped. */
   timeoutMs?: number;
   /** At most 3 (the default); a higher value is capped. */
@@ -198,7 +209,7 @@ export async function safeFetch(
   let hop: Hop | undefined;
   let stopped: Deadline['stopped'] = () => undefined;
   /** Every credential value sent on any hop, redacted from the response wherever it is echoed. */
-  const sent: string[] = [];
+  const sent: string[] = [...(options.redactValues ?? [])];
   // Everything, option parsing included, runs inside the try: a bad option or header never escapes unrewritten.
   try {
     const request = init ?? {};
@@ -224,13 +235,18 @@ export async function safeFetch(
       const current: Hop = hop;
       // Each hook gets its own copy: the checked URL is never handed out, so no hook can change where the hop goes.
       const checked = current.url.href;
+      // The values known when this hop's hooks run; every hook gets its own context.
+      const hopContext = (): HopContext => {
+        const redactor = echoRedactor(sent);
+        return { index: current.index, redact: (text) => redactor.text(text) };
+      };
       if (options.beforeHop) {
         const guard = options.beforeHop;
-        await fromCaller(() => guard(new URL(checked)));
+        await fromCaller(() => guard(new URL(checked), hopContext()));
       }
       const credentials: AttachableCredential[] = [];
       for (const provider of options.credentials ?? []) {
-        credentials.push(await fromCaller(() => provider(new URL(checked))));
+        credentials.push(await fromCaller(() => provider(new URL(checked), hopContext())));
       }
       sent.push(...credentials.map((c) => c.value));
       const { target, headers } = attach(current.url, baseHeaders, credentials, current.index);
