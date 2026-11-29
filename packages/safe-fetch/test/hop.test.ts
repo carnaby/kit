@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { SafeFetchError } from '../src/errors.ts';
-import { checkUrl, guardedLookup, type HopMode, redirectTarget } from '../src/hop.ts';
+import { checkHop, guardedLookup, type HopMode, redirectTarget } from '../src/hop.ts';
 import { type PrivateHosts, parsePrivateHosts } from '../src/index.ts';
 import type { DnsResolver } from '../src/types.ts';
 
@@ -63,6 +63,19 @@ describe('the guarded lookup', () => {
     expect(await refused('10.0.0.5')).toMatchObject({ code: 'EBLOCKED', onlyPublic: false });
     expect(await refused('93.184.216.34', '10.0.0.5')).toMatchObject({ code: 'EBLOCKED', onlyPublic: false });
     expect(await refused()).toMatchObject({ code: 'EBLOCKED', onlyPublic: false });
+  });
+
+  it('computes onlyPublic over the refused addresses, not the whole answer', async () => {
+    const boxes = parse('box.test:3000');
+    const error = await new Promise<unknown>((done) =>
+      guardedLookup('lan', boxes, fakeResolver(['93.184.216.34', '10.0.0.5']))(
+        'box.test',
+        { all: true },
+        done,
+      ),
+    );
+    // Only the public address is refused; the listed LAN address is allowed, so the refusal is about the mode.
+    expect(error).toMatchObject({ code: 'EBLOCKED', onlyPublic: true });
   });
 
   it('keeps the public rules without a list, and on public hops', async () => {
@@ -186,11 +199,11 @@ describe('the guarded lookup', () => {
 
 describe('URL checks', () => {
   it('gives every invalid_url and redirect_rejected refusal its reason', () => {
-    const first = checkUrl('https://example.com/', null, 0);
+    const first = checkHop('https://example.com/', null, 0);
     for (const [run, extra] of [
-      [() => checkUrl('not a url', null, 0), { code: 'invalid_url', reason: 'malformed' }],
-      [() => checkUrl('ftp://example.com/', null, 0), { code: 'invalid_url', reason: 'scheme' }],
-      [() => checkUrl('https://u:p@example.com/', null, 0), { code: 'invalid_url', reason: 'credentials' }],
+      [() => checkHop('not a url', null, 0), { code: 'invalid_url', reason: 'malformed' }],
+      [() => checkHop('ftp://example.com/', null, 0), { code: 'invalid_url', reason: 'scheme' }],
+      [() => checkHop('https://u:p@example.com/', null, 0), { code: 'invalid_url', reason: 'credentials' }],
       [
         () => redirectTarget(first, 'http://[', null),
         { code: 'redirect_rejected', reason: 'bad_location', hop: 1 },
@@ -205,51 +218,51 @@ describe('URL checks', () => {
   });
 
   it('answers like a public instance without a list', () => {
-    expect(() => checkUrl('http://example.com/data.json', null, 0)).toThrow(
+    expect(() => checkHop('http://example.com/data.json', null, 0)).toThrow(
       refusal('plain_http_not_allowed', { host: 'example.com' }),
     );
-    expect(() => checkUrl('https://example.com:8443/x', null, 0)).toThrow(
+    expect(() => checkHop('https://example.com:8443/x', null, 0)).toThrow(
       refusal('port_not_allowed', { host: 'example.com' }),
     );
-    expect(() => checkUrl('https://192.168.1.10/x', null, 0)).toThrow(
+    expect(() => checkHop('https://192.168.1.10/x', null, 0)).toThrow(
       refusal('blocked_address', { host: '192.168.1.10' }),
     );
-    expect(() => checkUrl('https://3232235786/x', null, 0)).toThrow(
+    expect(() => checkHop('https://3232235786/x', null, 0)).toThrow(
       refusal('blocked_address', { host: '192.168.1.10' }),
     );
-    expect(() => checkUrl('https://127.0.0.1/', null, 0)).toThrow(refusal('blocked_address'));
-    expect(() => checkUrl('https://[::ffff:7f00:1]/', null, 0)).toThrow(
+    expect(() => checkHop('https://127.0.0.1/', null, 0)).toThrow(refusal('blocked_address'));
+    expect(() => checkHop('https://[::ffff:7f00:1]/', null, 0)).toThrow(
       refusal('blocked_address', { host: '::ffff:7f00:1' }),
     );
-    expect(() => checkUrl('http://media-app:3000/', null, 0)).toThrow(refusal('plain_http_not_allowed'));
-    expect(checkUrl('https://example.com/x', null, 0).mode).toBe('public');
-    expect(checkUrl('https://example.com:443/x', null, 0).mode).toBe('public');
+    expect(() => checkHop('http://media-app:3000/', null, 0)).toThrow(refusal('plain_http_not_allowed'));
+    expect(checkHop('https://example.com/x', null, 0).mode).toBe('public');
+    expect(checkHop('https://example.com:443/x', null, 0).mode).toBe('public');
   });
 
   it('refuses what is not an http(s) URL as invalid', () => {
     for (const url of ['not a url', 'ftp://x.example/', 'file:///etc/passwd', 'https://u:p@x.example/']) {
       expect(
-        thrown(() => checkUrl(url, null, 0)),
+        thrown(() => checkHop(url, null, 0)),
         url,
       ).toMatchObject({ code: 'invalid_url', phase: 'url' });
       expect(
-        thrown(() => checkUrl(url, hosts, 0)),
+        thrown(() => checkHop(url, hosts, 0)),
         url,
       ).toMatchObject({ code: 'invalid_url', phase: 'url' });
     }
-    expect(thrown(() => checkUrl('ftp://x.example/', null, 0)).host).toBeUndefined();
+    expect(thrown(() => checkHop('ftp://x.example/', null, 0)).host).toBeUndefined();
   });
 
   it('keeps the https-only answer for plain http with credentials on a public instance', () => {
-    expect(() => checkUrl('http://user:pw@example.com/x', null, 0)).toThrow(
+    expect(() => checkHop('http://user:pw@example.com/x', null, 0)).toThrow(
       refusal('plain_http_not_allowed'),
     );
-    expect(() => checkUrl('https://user:pw@example.com/x', null, 0)).toThrow(refusal('invalid_url'));
+    expect(() => checkHop('https://user:pw@example.com/x', null, 0)).toThrow(refusal('invalid_url'));
   });
 
   it('accepts a URL object and returns its own copy', () => {
     const url = new URL('https://example.com/x');
-    const hop = checkUrl(url, null, 0);
+    const hop = checkHop(url, null, 0);
     expect(hop).toMatchObject({ mode: 'public', index: 0 });
     expect(hop.url.href).toBe('https://example.com/x');
     expect(hop.url).not.toBe(url);
@@ -257,38 +270,38 @@ describe('URL checks', () => {
 
   it('opens public https on another port only through a name:port entry', () => {
     const hosts = parsePrivateHosts('api.example.com:8443')!;
-    expect(checkUrl('https://api.example.com:8443/v1', hosts, 0).mode).toBe('mixed');
-    expect(() => checkUrl('https://api.example.com:9443/v1', hosts, 0)).toThrow(
+    expect(checkHop('https://api.example.com:8443/v1', hosts, 0).mode).toBe('mixed');
+    expect(() => checkHop('https://api.example.com:9443/v1', hosts, 0)).toThrow(
       expect.objectContaining({ code: 'port_not_allowed', host: 'api.example.com' }),
     );
-    expect(() => checkUrl('http://api.example.com:8443/v1', null, 0)).toThrow(
+    expect(() => checkHop('http://api.example.com:8443/v1', null, 0)).toThrow(
       expect.objectContaining({ code: 'plain_http_not_allowed' }),
     );
   });
 
   it('refuses https on another port without a list, whatever the address', () => {
-    expect(() => checkUrl('https://api.example.com:8443/v1', null, 0)).toThrow(refusal('port_not_allowed'));
+    expect(() => checkHop('https://api.example.com:8443/v1', null, 0)).toThrow(refusal('port_not_allowed'));
     // The port is checked first, as on a public instance; either way nothing is sent.
-    expect(() => checkUrl('https://10.0.0.5:8443/', null, 0)).toThrow(refusal('port_not_allowed'));
+    expect(() => checkHop('https://10.0.0.5:8443/', null, 0)).toThrow(refusal('port_not_allowed'));
   });
 
   it('classifies hops when a list is passed', () => {
-    expect(checkUrl('http://homeassistant.lan:8123/api/states', hosts, 0).mode).toBe('lan');
+    expect(checkHop('http://homeassistant.lan:8123/api/states', hosts, 0).mode).toBe('lan');
     // A name listed without a port keeps the plain behaviour: another port means every address must be listed.
-    expect(checkUrl('https://homeassistant.lan:8123/', hosts, 0).mode).toBe('lan');
-    expect(checkUrl('https://homeassistant.lan/', hosts, 0).mode).toBe('mixed');
-    expect(checkUrl('https://proxmox.home.arpa:8006/', hosts, 0).mode).toBe('lan');
-    expect(checkUrl('https://api.example.com/', hosts, 0).mode).toBe('mixed');
-    expect(checkUrl('http://192.168.1.10:9090/', hosts, 0).mode).toBe('lan');
-    expect(checkUrl('http://3232235786:9090/', hosts, 0).url.hostname).toBe('192.168.1.10');
-    expect(checkUrl('https://8.8.8.8/', hosts, 0).mode).toBe('public');
+    expect(checkHop('https://homeassistant.lan:8123/', hosts, 0).mode).toBe('lan');
+    expect(checkHop('https://homeassistant.lan/', hosts, 0).mode).toBe('mixed');
+    expect(checkHop('https://proxmox.home.arpa:8006/', hosts, 0).mode).toBe('lan');
+    expect(checkHop('https://api.example.com/', hosts, 0).mode).toBe('mixed');
+    expect(checkHop('http://192.168.1.10:9090/', hosts, 0).mode).toBe('lan');
+    expect(checkHop('http://3232235786:9090/', hosts, 0).url.hostname).toBe('192.168.1.10');
+    expect(checkHop('https://8.8.8.8/', hosts, 0).mode).toBe('public');
   });
 
   it('leaves an unlisted name on http or another port to the lookup, which a range may open', () => {
     const range = parse('192.168.1.0/24');
-    expect(checkUrl('http://printer.example/', range, 0).mode).toBe('lan');
-    expect(checkUrl('https://printer.example:8443/', range, 0).mode).toBe('lan');
-    expect(checkUrl('http://printer.example:631/', range, 0).mode).toBe('lan');
+    expect(checkHop('http://printer.example/', range, 0).mode).toBe('lan');
+    expect(checkHop('https://printer.example:8443/', range, 0).mode).toBe('lan');
+    expect(checkHop('http://printer.example:631/', range, 0).mode).toBe('lan');
   });
 
   it('refuses literals the list does not cover, in every spelling', () => {
@@ -302,51 +315,51 @@ describe('URL checks', () => {
       ['https://169.254.169.254/', '169.254.169.254'],
     ] as const) {
       expect(
-        thrown(() => checkUrl(url, hosts, 0)),
+        thrown(() => checkHop(url, hosts, 0)),
         url,
       ).toMatchObject({ code: 'blocked_address', host });
     }
-    expect(() => checkUrl('http://8.8.8.8/', hosts, 0)).toThrow(
+    expect(() => checkHop('http://8.8.8.8/', hosts, 0)).toThrow(
       refusal('plain_http_not_allowed', { host: '8.8.8.8' }),
     );
-    expect(() => checkUrl('https://8.8.8.8:8443/', hosts, 0)).toThrow(
+    expect(() => checkHop('https://8.8.8.8:8443/', hosts, 0)).toThrow(
       refusal('port_not_allowed', { host: '8.8.8.8' }),
     );
   });
 
   it('keeps an address entry with a port to that port for a literal', () => {
     const ported = parse('192.168.1.5:8080, [fd00::5]:8443, 8.8.8.8:8443');
-    expect(checkUrl('http://192.168.1.5:8080/', ported, 0).mode).toBe('lan');
-    expect(() => checkUrl('http://192.168.1.5:8081/', ported, 0)).toThrow(
+    expect(checkHop('http://192.168.1.5:8080/', ported, 0).mode).toBe('lan');
+    expect(() => checkHop('http://192.168.1.5:8081/', ported, 0)).toThrow(
       refusal('blocked_address', { host: '192.168.1.5' }),
     );
-    expect(() => checkUrl('http://192.168.1.5/', ported, 0)).toThrow(refusal('blocked_address'));
-    expect(checkUrl('https://[fd00::5]:8443/', ported, 0).mode).toBe('lan');
-    expect(() => checkUrl('https://[fd00::5]/', ported, 0)).toThrow(
+    expect(() => checkHop('http://192.168.1.5/', ported, 0)).toThrow(refusal('blocked_address'));
+    expect(checkHop('https://[fd00::5]:8443/', ported, 0).mode).toBe('lan');
+    expect(() => checkHop('https://[fd00::5]/', ported, 0)).toThrow(
       refusal('blocked_address', { host: 'fd00::5' }),
     );
-    expect(checkUrl('https://8.8.8.8:8443/', ported, 0).mode).toBe('lan');
-    expect(() => checkUrl('https://8.8.8.8:9443/', ported, 0)).toThrow(refusal('port_not_allowed'));
-    expect(checkUrl('https://8.8.8.8/', ported, 0).mode).toBe('public');
+    expect(checkHop('https://8.8.8.8:8443/', ported, 0).mode).toBe('lan');
+    expect(() => checkHop('https://8.8.8.8:9443/', ported, 0)).toThrow(refusal('port_not_allowed'));
+    expect(checkHop('https://8.8.8.8/', ported, 0).mode).toBe('public');
   });
 
   it('opens a metadata address only for an entry naming it exactly', () => {
-    expect(() => checkUrl('http://169.254.169.254/', parse('169.254.0.0/16'), 0)).toThrow(
+    expect(() => checkHop('http://169.254.169.254/', parse('169.254.0.0/16'), 0)).toThrow(
       refusal('blocked_address', { host: '169.254.169.254' }),
     );
-    expect(checkUrl('http://169.254.169.254/', parse('169.254.169.254'), 0).mode).toBe('lan');
-    expect(checkUrl('http://169.254.169.254/latest', parse('169.254.169.254:80'), 0).mode).toBe('lan');
-    expect(() => checkUrl('http://169.254.169.254:81/latest', parse('169.254.169.254:80'), 0)).toThrow(
+    expect(checkHop('http://169.254.169.254/', parse('169.254.169.254'), 0).mode).toBe('lan');
+    expect(checkHop('http://169.254.169.254/latest', parse('169.254.169.254:80'), 0).mode).toBe('lan');
+    expect(() => checkHop('http://169.254.169.254:81/latest', parse('169.254.169.254:80'), 0)).toThrow(
       refusal('blocked_address'),
     );
     // A range opens other link-local literals, but never the metadata address inside it.
-    expect(checkUrl('http://169.254.1.1/', parse('169.254.0.0/16'), 0).mode).toBe('lan');
+    expect(checkHop('http://169.254.1.1/', parse('169.254.0.0/16'), 0).mode).toBe('lan');
   });
 
   it('keeps a name listed with ports to those ports', () => {
     const box = parse('box.lan:3000');
-    expect(checkUrl('http://box.lan:3000/', box, 0).mode).toBe('lan');
-    expect(checkUrl('https://box.lan:3000/', box, 0).mode).toBe('mixed');
+    expect(checkHop('http://box.lan:3000/', box, 0).mode).toBe('lan');
+    expect(checkHop('https://box.lan:3000/', box, 0).mode).toBe('mixed');
     for (const url of [
       'http://box.lan:3001/',
       'https://box.lan/',
@@ -354,7 +367,7 @@ describe('URL checks', () => {
       'http://BOX.lan.:3001/',
     ]) {
       expect(
-        thrown(() => checkUrl(url, box, 0)),
+        thrown(() => checkHop(url, box, 0)),
         url,
       ).toMatchObject({
         code: 'port_not_allowed',
@@ -362,33 +375,33 @@ describe('URL checks', () => {
         hop: 0,
       });
     }
-    expect(thrown(() => checkUrl('http://box.lan:3001/', box, 0)).host).toBe('box.lan');
+    expect(thrown(() => checkHop('http://box.lan:3001/', box, 0)).host).toBe('box.lan');
     // Another entry that lists the name for every port wins over the port.
-    expect(checkUrl('http://box.lan:3001/', parse('*.lan, box.lan:3000'), 0).mode).toBe('lan');
+    expect(checkHop('http://box.lan:3001/', parse('*.lan, box.lan:3000'), 0).mode).toBe('lan');
     // ... and keeps its plain behaviour: https on another port reaches only the list's addresses.
-    expect(checkUrl('https://box.lan:3000/', parse('*.lan, box.lan:3000'), 0).mode).toBe('lan');
+    expect(checkHop('https://box.lan:3000/', parse('*.lan, box.lan:3000'), 0).mode).toBe('lan');
     const both = parse('box.lan, box.lan:8443');
-    expect(checkUrl('https://box.lan:8443/', both, 0).mode).toBe('lan');
-    expect(checkUrl('https://box.lan:8444/', both, 0).mode).toBe('lan');
-    expect(checkUrl('https://box.lan/', both, 0).mode).toBe('mixed');
+    expect(checkHop('https://box.lan:8443/', both, 0).mode).toBe('lan');
+    expect(checkHop('https://box.lan:8444/', both, 0).mode).toBe('lan');
+    expect(checkHop('https://box.lan/', both, 0).mode).toBe('mixed');
     // An unlisted name is still left to the lookup.
-    expect(checkUrl('http://other.lan:3001/', box, 0).mode).toBe('lan');
+    expect(checkHop('http://other.lan:3001/', box, 0).mode).toBe('lan');
   });
 
   it('matches names with ports in any spelling: case, trailing dot, IDN', () => {
     const media = parse(' Media-App:3000 , [::1], status.lan. ');
-    expect(checkUrl('http://media-app:3000/api', media, 0).mode).toBe('lan');
-    expect(() => checkUrl('http://media-app:3001/api', media, 0)).toThrow(refusal('port_not_allowed'));
-    expect(checkUrl('http://[::1]:9/', media, 0).mode).toBe('lan');
-    expect(checkUrl('http://STATUS.lan./', media, 0).mode).toBe('lan');
-    expect(checkUrl('https://Homeassistant.LAN./', hosts, 0).mode).toBe('mixed');
-    expect(checkUrl('http://HomeAssistant.LAN.:8123/', hosts, 0).mode).toBe('lan');
+    expect(checkHop('http://media-app:3000/api', media, 0).mode).toBe('lan');
+    expect(() => checkHop('http://media-app:3001/api', media, 0)).toThrow(refusal('port_not_allowed'));
+    expect(checkHop('http://[::1]:9/', media, 0).mode).toBe('lan');
+    expect(checkHop('http://STATUS.lan./', media, 0).mode).toBe('lan');
+    expect(checkHop('https://Homeassistant.LAN./', hosts, 0).mode).toBe('mixed');
+    expect(checkHop('http://HomeAssistant.LAN.:8123/', hosts, 0).mode).toBe('lan');
     const api = parse('api.example.com:8443, bücher.lan:8443');
-    expect(checkUrl('https://API.example.com.:8443/', api, 0).mode).toBe('mixed');
-    expect(() => checkUrl('https://api.example.com.:9443/', api, 0)).toThrow(refusal('port_not_allowed'));
-    expect(checkUrl('https://bücher.lan:8443/', api, 0).mode).toBe('mixed');
-    expect(checkUrl('https://xn--bcher-kva.lan:8443/', api, 0).mode).toBe('mixed');
-    expect(() => checkUrl('https://bücher.lan:8444/', api, 0)).toThrow(refusal('port_not_allowed'));
+    expect(checkHop('https://API.example.com.:8443/', api, 0).mode).toBe('mixed');
+    expect(() => checkHop('https://api.example.com.:9443/', api, 0)).toThrow(refusal('port_not_allowed'));
+    expect(checkHop('https://bücher.lan:8443/', api, 0).mode).toBe('mixed');
+    expect(checkHop('https://xn--bcher-kva.lan:8443/', api, 0).mode).toBe('mixed');
+    expect(() => checkHop('https://bücher.lan:8444/', api, 0)).toThrow(refusal('port_not_allowed'));
   });
 
   it('refuses an IPv6 address with a zone id without crashing', () => {
@@ -398,7 +411,7 @@ describe('URL checks', () => {
         'http://[fe80::1%eth0]/',
         'https://[fe80::1%25eth0]:8443/',
       ]) {
-        const error = thrown(() => checkUrl(url, list, 0));
+        const error = thrown(() => checkHop(url, list, 0));
         expect(['invalid_url', 'blocked_address'], url).toContain(error.code);
         expect(error.phase).toBe('url');
       }
@@ -408,27 +421,27 @@ describe('URL checks', () => {
   it('marks a refusal of the URL as written with hop 0 and phase url', () => {
     for (const url of ['http://example.com/x', 'https://10.0.0.1/x', 'https://example.com:8443/x', 'nope']) {
       expect(
-        thrown(() => checkUrl(url, null, 0)),
+        thrown(() => checkHop(url, null, 0)),
         url,
       ).toMatchObject({ hop: 0, phase: 'url' });
     }
-    expect(thrown(() => checkUrl('https://10.0.0.1/x', null, 2))).toMatchObject({ hop: 2, phase: 'url' });
+    expect(thrown(() => checkHop('https://10.0.0.1/x', null, 2))).toMatchObject({ hop: 2, phase: 'url' });
   });
 
   it('builds structured errors without a cause', () => {
-    const error = thrown(() => checkUrl('https://10.0.0.1/x', null, 0));
+    const error = thrown(() => checkHop('https://10.0.0.1/x', null, 0));
     expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe('SafeFetchError');
     expect(error.message).toBe('Address is in a private or local network');
     expect(error.cause).toBeUndefined();
     expect('cause' in error).toBe(false);
-    expect('host' in thrown(() => checkUrl('nope', null, 0))).toBe(false);
+    expect('host' in thrown(() => checkHop('nope', null, 0))).toBe(false);
   });
 
   it('never puts the path or query into an error', () => {
     expect.assertions(2);
     try {
-      checkUrl('http://10.0.0.1/p?api_key=sekret-canary', null, 0);
+      checkHop('http://10.0.0.1/p?api_key=sekret-canary', null, 0);
     } catch (e) {
       expect(JSON.stringify({ ...(e as object), m: (e as Error).message })).not.toMatch(/sekret-canary|\/p/);
       expect((e as Error).cause).toBeUndefined();
@@ -436,13 +449,13 @@ describe('URL checks', () => {
   });
 
   it('never puts the path or query into any refusal', () => {
-    const from = checkUrl('https://a.example/', null, 0);
+    const from = checkHop('https://a.example/', null, 0);
     const errors = [
-      thrown(() => checkUrl('http://10.0.0.1/p?api_key=sekret-canary', hosts, 0)),
-      thrown(() => checkUrl('https://10.0.0.1/p?api_key=sekret-canary', null, 0)),
-      thrown(() => checkUrl('https://example.com:8443/p?api_key=sekret-canary', null, 0)),
-      thrown(() => checkUrl('ftp://example.com/p?api_key=sekret-canary', null, 0)),
-      thrown(() => checkUrl('https://u:sekret-canary@example.com/p', null, 0)),
+      thrown(() => checkHop('http://10.0.0.1/p?api_key=sekret-canary', hosts, 0)),
+      thrown(() => checkHop('https://10.0.0.1/p?api_key=sekret-canary', null, 0)),
+      thrown(() => checkHop('https://example.com:8443/p?api_key=sekret-canary', null, 0)),
+      thrown(() => checkHop('ftp://example.com/p?api_key=sekret-canary', null, 0)),
+      thrown(() => checkHop('https://u:sekret-canary@example.com/p', null, 0)),
       thrown(() => redirectTarget(from, 'http://a.example/p?api_key=sekret-canary', null)),
       thrown(() => redirectTarget(from, 'https://10.0.0.1/p?api_key=sekret-canary', null)),
       thrown(() => redirectTarget(from, 'http://[/p?api_key=sekret-canary', null)),
@@ -457,14 +470,14 @@ describe('URL checks', () => {
 
 describe('redirect targets', () => {
   it('marks a redirect target with its hop index', () => {
-    const first = checkUrl('https://a.example/', null, 0);
+    const first = checkHop('https://a.example/', null, 0);
     expect(() => redirectTarget(first, 'http://a.example/', null)).toThrow(
       expect.objectContaining({ code: 'redirect_rejected', hop: 1, phase: 'url' }),
     );
   });
 
   it('checks a redirect target like the first hop, as a later hop', () => {
-    const from = checkUrl('https://a.example/', null, 0);
+    const from = checkHop('https://a.example/', null, 0);
     expect(thrown(() => redirectTarget(from, 'https://10.0.0.1/x', null))).toMatchObject({
       code: 'blocked_address',
       hop: 1,
@@ -474,13 +487,13 @@ describe('redirect targets', () => {
     expect(() => redirectTarget(from, 'https://169.254.169.254/latest', null)).toThrow(
       refusal('blocked_address'),
     );
-    const later = redirectTarget(checkUrl('https://a.example/', null, 2), '/next', null);
+    const later = redirectTarget(checkHop('https://a.example/', null, 2), '/next', null);
     expect(later).toMatchObject({ index: 3, mode: 'public' });
     expect(later.url.href).toBe('https://a.example/next');
   });
 
   it('refuses a malformed redirect location', () => {
-    const from = checkUrl('http://192.168.1.10/a', hosts, 0);
+    const from = checkHop('http://192.168.1.10/a', hosts, 0);
     expect(thrown(() => redirectTarget(from, 'http://[', hosts))).toMatchObject({
       code: 'redirect_rejected',
       hop: 1,
@@ -490,16 +503,16 @@ describe('redirect targets', () => {
 
   it('refuses a redirect from https:// down to http://, even into the list', () => {
     expect(() =>
-      redirectTarget(checkUrl('https://example.com/a', hosts, 0), 'http://192.168.1.10/x', hosts),
+      redirectTarget(checkHop('https://example.com/a', hosts, 0), 'http://192.168.1.10/x', hosts),
     ).toThrow(refusal('redirect_rejected', { hop: 1 }));
     const policy = parse('a.example');
-    const from = checkUrl('https://a.example/x', policy, 0);
+    const from = checkHop('https://a.example/x', policy, 0);
     expect(() => redirectTarget(from, 'http://a.example/y', policy)).toThrow(refusal('redirect_rejected'));
     expect(redirectTarget(from, '/y', policy).url.href).toBe('https://a.example/y');
   });
 
   it('follows http inside the list and stops at an address it does not cover', () => {
-    const from = checkUrl('http://192.168.1.10/a', hosts, 0);
+    const from = checkHop('http://192.168.1.10/a', hosts, 0);
     const next = redirectTarget(from, '/b', hosts);
     expect(next).toMatchObject({ mode: 'lan', index: 1 });
     expect(next.url.href).toBe('http://192.168.1.10/b');

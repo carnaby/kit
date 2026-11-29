@@ -89,6 +89,13 @@ describe('ports', () => {
     expect(hosts.listsHost('[fd00::1]', 80)).toBe(false);
   });
 
+  it('lists an IPv6 address with a port by its bare or bracketed form', () => {
+    const hosts = parsePrivateHosts('[::1]:8443')!;
+    expect(hosts.listsHost('::1', 8443)).toBe(true);
+    expect(hosts.listsHost('::1', 8444)).toBe(false);
+    expect(hosts.listsHost('[::1]', 8443)).toBe(true);
+  });
+
   it('lets an entry without a port win over one with a port for the same host', () => {
     const hosts = parsePrivateHosts('box.lan:81, box.lan, 10.0.0.5:81, 10.0.0.0/24')!;
     expect(hosts.listsHost('box.lan', 9)).toBe(true);

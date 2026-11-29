@@ -56,7 +56,7 @@ function refuse(
  * port of an address entry (no DNS lookup happens for it); a name is decided by the lookup (`guardedLookup`), except
  * for the port of a `name:port` entry, which the lookup cannot see.
  */
-export function checkUrl(raw: string | URL, privateHosts: PrivateHosts | null, index: number): Hop {
+export function checkHop(raw: string | URL, privateHosts: PrivateHosts | null, index: number): Hop {
   let url: URL;
   try {
     url = new URL(String(raw));
@@ -97,6 +97,24 @@ export function checkUrl(raw: string | URL, privateHosts: PrivateHosts | null, i
   return hop(plain ? 'lan' : 'mixed');
 }
 
+/** The answer of `checkUrl`: the URL passes, or the error `safeFetch` would throw for it before connecting. */
+export type CheckUrlResult = { ok: true } | { ok: false; error: SafeFetchError };
+
+/**
+ * The checks `safeFetch` makes on a URL before it connects (scheme, credentials, plain http, port, address
+ * literals), without a request and without DNS. It never throws: anything that is not a usable URL is `invalid_url`.
+ * A name that resolves to a forbidden address is still refused at connection time, so `ok` is not a promise.
+ */
+export function checkUrl(url: string | URL, privateHosts: PrivateHosts | null): CheckUrlResult {
+  try {
+    checkHop(url, privateHosts, 0);
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof SafeFetchError) return { ok: false, error };
+    return { ok: false, error: refuse('invalid_url', MESSAGES.invalid, 0, { reason: 'malformed' }) };
+  }
+}
+
 /** The next hop of a redirect: never from https:// down to http://, then the same checks as the first hop. */
 export function redirectTarget(from: Hop, location: string, privateHosts: PrivateHosts | null): Hop {
   const index = from.index + 1;
@@ -108,7 +126,7 @@ export function redirectTarget(from: Hop, location: string, privateHosts: Privat
   }
   if (from.url.protocol === 'https:' && target.protocol === 'http:')
     throw refuse('redirect_rejected', MESSAGES.downgrade, index, { reason: 'downgrade' });
-  return checkUrl(target, privateHosts, index);
+  return checkHop(target, privateHosts, index);
 }
 
 const systemResolver: DnsResolver = (hostname, options, callback) => dnsLookup(hostname, options, callback);

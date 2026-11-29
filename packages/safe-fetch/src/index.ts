@@ -9,6 +9,7 @@ export {
   type SafeFetchErrorReason,
   type SafeFetchPhase,
 } from './errors.ts';
+export { type CheckUrlResult, checkUrl } from './hop.ts';
 export { type PrivateHosts, PrivateHostsError, parsePrivateHosts } from './private-hosts.ts';
 export { redactEcho, redactEchoJson } from './redact.ts';
 export { createSafeFetch, type SafeFetchOptions, safeFetch } from './safe-fetch.ts';

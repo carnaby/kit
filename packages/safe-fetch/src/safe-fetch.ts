@@ -5,7 +5,7 @@
  */
 import { FormData as UndiciFormData, fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError } from './errors.ts';
-import { checkUrl, dispatcherFor, type Hop, redirectTarget } from './hop.ts';
+import { checkHop, dispatcherFor, type Hop, redirectTarget } from './hop.ts';
 import type { PrivateHosts } from './private-hosts.ts';
 import { echoRedactor } from './redact.ts';
 import {
@@ -219,7 +219,7 @@ export async function safeFetch(
     }
     const body = requestBody(request.body);
 
-    hop = checkUrl(input, options.privateHosts, 0);
+    hop = checkHop(input, options.privateHosts, 0);
     for (;;) {
       const current: Hop = hop;
       // Each hook gets its own copy: the checked URL is never handed out, so no hook can change where the hop goes.

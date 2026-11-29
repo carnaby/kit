@@ -132,7 +132,7 @@ function findBlocked(error: unknown, depth = 0): { onlyPublic?: unknown } | unde
 /**
  * The error of a failed request as a `SafeFetchError` that says only what kind of failure it was: client errors can
  * describe the request (its URL, a query secret, a header value), so none of their text, and no `cause`, is kept.
- * `hop` is the hop the failure happened on and `host` its host name (kept only for `blocked_address`). `stopped`
+ * `hop` is the hop the failure happened on and `host` its host name (kept only for `blocked_address`, `plain_http_not_allowed` and `port_not_allowed`). `stopped`
  * says the request's signal had fired, so the failure is that abort or timeout, whatever the client threw (the
  * caller's abort reason is never kept either). `url` is the URL of the hop: when the lookup refused an answer of
  * public addresses only (`onlyPublic`), the scheme or port of that URL is what kept them out, so the error is
