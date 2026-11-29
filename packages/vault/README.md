@@ -122,7 +122,9 @@ import { parseHttpBindingUrl } from '@carnaby/vault';
 const privateHosts = parsePrivateHosts(process.env.ALLOW_PRIVATE_HOSTS);
 
 export function checkedBindingUrl(address: string): { origin: string; pathPrefix: string } {
-  const { origin, pathPrefix } = parseHttpBindingUrl(address);
+  const { origin, pathPrefix } = parseHttpBindingUrl(address, {
+    allowPlainHttp: (host, port) => privateHosts?.listsHost(host, port) ?? false,
+  });
   const reachable = checkUrl(origin, privateHosts);
   if (!reachable.ok) throw new Error(`This address cannot be used: ${reachable.error.code}`);
   return { origin, pathPrefix };
@@ -354,36 +356,60 @@ console.log(response.status);
 Related helpers:
 
 - `vaultBindingGuard({ resolver, ref, use })` is a `beforeHop` guard for a client that attaches the key itself (an SDK):
-  it checks the binding on every hop and records the use, without decrypting.
+  it checks the binding on every hop and records the use, without decrypting. Get it from `vaultSdkCredential`, which
+  pairs it with the key and its redaction (below).
+- `vaultSdkCredential({ resolver, ref, use, url })` resolves the key once for `url`, the address the SDK will call (the
+  binding is checked and the use recorded there), and returns `{ value, beforeHop, redactValues }`: the key for the
+  SDK, the binding guard, and `[value]` for `redactValues`, so an echo of the key is redacted from the response and
+  from a redirect hop's error and audit. `redactValues` only redacts; the guard is what stops a redirect to another
+  target.
 - `staticHttpCredential({ ref, value, binding })` binds a value that lives outside the vault (an environment variable)
   the same way.
 - `resolver.resolveForSmtp(ref, { host, port, user }, use)` returns an SMTP password for a matching server and user.
 - `resolver.getVersion(ref)` returns `{ id, revision, binding }` without decrypting.
 - `isSecretError(error)` recognises the four secret errors (`SECRET_NOT_FOUND`, `SECRET_UNREADABLE`,
   `SECRET_BINDING_MISMATCH`, `SECRETS_DISABLED`) by their `code`, which survives a bundler that duplicates the classes.
-  The codes are listed in `SECRET_ERROR_CODES`. A `SecretBindingError` names the `target` (origin and path, without a
+  The codes are listed in `SECRET_ERROR_CODES`, and `SecretErrorCode` is their type. A `SecretBindingError` names the `target` (origin and path, without a
   query) and what the secret `allowed`, so its message tells the person who sees it where the request went: show it
   only to the person whose request it was.
 - When `aadFor` throws while a secret is opened, the resolver throws a `SecretUnreadableError`, without the original
   error, which could quote the row.
+
+For an SDK that attaches its key itself, with the `resolver` from above:
+
+```ts
+import { createSafeFetch, parsePrivateHosts } from '@carnaby/safe-fetch';
+import { vaultSdkCredential } from '@carnaby/vault';
+
+const privateHosts = parsePrivateHosts(process.env.ALLOW_PRIVATE_HOSTS);
+const use = { userId: 'u1', purpose: 'summarise' };
+const url = 'https://api.example.com/v1/'; // the address the SDK will call
+
+const sdk = await vaultSdkCredential({ resolver, ref: 'llm-api-key', use, url });
+const fetch = createSafeFetch({ privateHosts, beforeHop: sdk.beforeHop, redactValues: sdk.redactValues });
+// Give the SDK both: new SdkClient({ apiKey: sdk.value, fetch })
+```
 
 `resolveForHttp(ref, url, use, options?)` and `checkHttpUse(ref, url, use, options?)` take `ResolveOptions`, a
 `redact?: (text: string) => string` function. It is applied to the `target` of a refusal, in the `SecretBindingError`
 and in the `useDenied` audit. Without it nothing is redacted, because the target is then the URL your own code gave.
 `vaultHttpCredential`, `vaultBindingGuard` and `staticHttpCredential` pass `HopContext.redact` of the request for you,
 so with them a value that an earlier hop sent and a redirect echoed into the next target is replaced in the error and
-the audit. Call the resolver directly with `redact` only when you drive it yourself.
+the audit. On hop 0 it changes nothing: that URL is the one your code gave, and nothing has been sent yet. Call the
+resolver directly with `redact` only when you drive it yourself.
 
 The lists of codes of the binding module are exported as arrays: `BINDING_INPUT_ISSUES` (`SecretBindingInputError`
 codes), `SECRET_PARAM_ISSUES`, `SECRET_VALUE_ISSUES` and `HTTP_BINDING_MISMATCHES`, all also from
-`@carnaby/vault/binding`, and `REKEY_UNREADABLE_REASONS` below.
+`@carnaby/vault/binding`. `SECRET_ERROR_CODES` and `REKEY_UNREADABLE_REASONS` (see "Rotating the key") come from the
+main entry only.
 
 ### Redaction
 
 There are two kinds of redaction, for two audiences.
 
 - **Per request, for what a user can see.** Errors and audit entries of a request are redacted only of the values that
-  this request sent on earlier hops (and `redactValues` of `safeFetch`). A user of a multi-user application can send a
+  this request sent on earlier hops (and `redactValues` of `safeFetch`); hop 0, the URL your code gave, is never
+  redacted. A user of a multi-user application can send a
   request to an address of their choosing and read the error, so redacting every secret in the process there would
   tell them, with a `[REDACTED]`, that their guess of someone else's value is right.
 - **Process-wide, for the operator.** Every value the resolver decrypts, and every value `staticHttpCredential` sends,
@@ -406,11 +432,11 @@ under the same AAD. It returns a `RekeyResult`:
 - `unreadable`: `{ id, keyId, reason }` for each row it could not reseal. These rows are left untouched. The reasons
   are listed in `REKEY_UNREADABLE_REASONS`.
 
-| `reason`       | Meaning                                                            | What to do                                                                                 |
-| -------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| `unknown_key`  | The row's key is not in the keyring.                               | Add that key to the previous keys. Do not remove an old key while rows still name it.      |
-| `not_openable` | The key is known, but the value does not open.                     | The ciphertext is damaged or the AAD changed (a column, the label). Restore from a backup. |
-| `bad_row`      | `aadFor` threw: a field has a control character or lone surrogate. | Fix the stored field, or ask the owner to create the secret again.                         |
+| `reason`       | Meaning                                                            | What to do                                                                                                                                                                                |
+| -------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unknown_key`  | The row's key is not in the keyring.                               | Add that key to the previous keys. Do not remove an old key while rows still name it.                                                                                                     |
+| `not_openable` | The key is known, but the value does not open.                     | The ciphertext is damaged or the AAD changed (a column, the label). Restore from a backup.                                                                                                |
+| `bad_row`      | `aadFor` threw: a field has a control character or lone surrogate. | Ask the owner to create the secret again. The binding fields are part of the AAD, so editing a field gives `not_openable`; or open the row with the AAD it was sealed with and reseal it. |
 
 One bad row never stops the others from being resealed. The `aadFor` error itself is not returned, because it may
 quote the row.
