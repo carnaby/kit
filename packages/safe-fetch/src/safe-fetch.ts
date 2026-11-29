@@ -209,9 +209,17 @@ export async function safeFetch(
   let hop: Hop | undefined;
   let stopped: Deadline['stopped'] = () => undefined;
   /** Every credential value sent on any hop, redacted from the response wherever it is echoed. */
-  const sent: string[] = [...(options.redactValues ?? [])];
+  const sent: string[] = [];
   // Everything, option parsing included, runs inside the try: a bad option or header never escapes unrewritten.
   try {
+    const extra: unknown = options.redactValues ?? [];
+    if (!Array.isArray(extra) || extra.some((v) => typeof v !== 'string')) {
+      throw new SafeFetchError('failed', 'redactValues must be an array of strings', {
+        hop: 0,
+        phase: 'url',
+      });
+    }
+    sent.push(...(extra as string[]));
     const request = init ?? {};
     // Fails closed: anything but exactly 'streaming' keeps the strict caps.
     const strict = options.limits !== 'streaming';

@@ -1050,7 +1050,7 @@ describe('hop context and redactValues', () => {
     });
     expect(await res.text()).toBe('body [REDACTED]');
     expect(res.headers.get('x-echo')).toBe('key=[REDACTED]');
-    expect(res.statusText).not.toContain(own);
+    expect(res.statusText).toBe('status [REDACTED]');
     expect(hookText).toBe('x [REDACTED]');
 
     const redirecting = await startServer((_req, res) => {
@@ -1065,6 +1065,21 @@ describe('hop context and redactValues', () => {
       }),
     );
     expect(error).toMatchObject({ code: 'blocked_address', hop: 1, host: '[REDACTED].test' });
+  });
+
+  it('refuses a redactValues that is not an array of strings, without echoing it', async () => {
+    const server = await startServer((_req, res) => res.end('ok'));
+    for (const bad of [5, 'key-value-xyz']) {
+      const error = await failure(
+        safeFetch(`${server.origin}/`, undefined, {
+          privateHosts: LOCAL,
+          redactValues: bad as unknown as string[],
+        }),
+      );
+      expect(error).toBeInstanceOf(SafeFetchError);
+      expect(error.code).toBe('failed');
+      expect(error.message).not.toContain(String(bad));
+    }
   });
 
   it('ignores an empty redactValues entry and a duplicate of a provider value', async () => {
