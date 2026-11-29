@@ -33,7 +33,7 @@ import {
   type RecordedRequest,
   startFakeServer,
 } from '../src/testing/index.ts';
-import { aadFor, LABEL, memoryStore, newKeyring, sealRow, type TestUse } from './helpers.ts';
+import { aadFor, hopAt, LABEL, memoryStore, newKeyring, sealRow, type TestUse } from './helpers.ts';
 
 /** The fake servers listen on 127.0.0.1, which an address entry opens. */
 const LOCAL = parsePrivateHosts('127.0.0.1')!;
@@ -553,6 +553,72 @@ describe('anti-goals', () => {
     }
     // Neither package logs; whatever was written meanwhile holds no canary.
     for (const canary of canaries) canary.assertAbsent(...logs);
+  });
+
+  it("never confirms a guess of another owner's value in a binding error or the audit", async () => {
+    // One table, two owners. Bob's value was decrypted in this process; Alice asks for a target outside her binding
+    // with a guess of Bob's value in the path. Redacting it would confirm the guess.
+    const keyring = newKeyring();
+    const alice = sealRow(keyring, {
+      ref: 'alice-api',
+      owner: 'alice',
+      binding: httpBinding('https://api.example.com', 'header', 'X-Api-Key'),
+      value: 'alice-secret-value-1',
+    });
+    const bob = sealRow(keyring, {
+      ref: 'bob-api',
+      owner: 'bob',
+      binding: httpBinding('https://bob.example.com', 'header', 'X-Api-Key'),
+      value: 'bob-secret-value-77',
+    });
+    const denied: string[] = [];
+    const audit: AuditSink<TestUse> = {
+      async useDenied(_row, target) {
+        denied.push(target);
+      },
+    };
+    const resolver = new SecretResolver<TestUse>({
+      store: memoryStore([alice, bob]),
+      keyring,
+      aadFor,
+      audit,
+    });
+    expect((await resolver.resolveForHttp('bob-api', 'https://bob.example.com/v1/x', USE)).value).toBe(
+      'bob-secret-value-77',
+    );
+    const guess = 'https://elsewhere.example/bob-secret-value-77';
+
+    const direct = await failure(
+      resolver.resolveForHttp('alice-api', guess, USE, { redact: hopAt(0).redact }),
+    );
+    expect(direct).toBeInstanceOf(SecretBindingError);
+    expect((direct as SecretBindingError).target).toBe(guess);
+
+    const viaVault = await failure(
+      safeFetch(guess, undefined, {
+        privateHosts: null,
+        credentials: [vaultHttpCredential({ resolver, ref: 'alice-api', use: USE })],
+      }),
+    );
+    expect(viaVault).toBeInstanceOf(SecretBindingError);
+    expect((viaVault as SecretBindingError).target).toBe(guess);
+
+    const viaStatic = await failure(
+      safeFetch(guess, undefined, {
+        privateHosts: null,
+        credentials: [
+          staticHttpCredential({
+            ref: 'alice-env',
+            value: 'alice-static-value-1',
+            binding: alice.binding as HttpSecretBinding,
+          }),
+        ],
+      }),
+    );
+    expect(viaStatic).toBeInstanceOf(SecretBindingError);
+    expect((viaStatic as SecretBindingError).target).toBe(guess);
+
+    expect(denied).toEqual([guess, guess]);
   });
 
   it('a swapped row or binding does not decrypt', async () => {

@@ -23,6 +23,7 @@ export { getResolvedSecretValues, rememberSecretValue, sanitize } from './redact
 export { type RekeyResult, rekeyRows } from './rekey.ts';
 export {
   type AuditSink,
+  type ResolveOptions,
   SecretResolver,
   type SecretResolverOptions,
   type SecretRow,

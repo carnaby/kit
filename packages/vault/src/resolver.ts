@@ -9,7 +9,7 @@ import {
   SecretsDisabledError,
   SecretUnreadableError,
 } from './errors.ts';
-import { rememberSecretValue, sanitize } from './redaction.ts';
+import { rememberSecretValue } from './redaction.ts';
 
 /** One stored secret: metadata, binding and the sealed value, as one read of the application's table. */
 export interface SecretRow {
@@ -54,6 +54,17 @@ export interface SmtpTarget {
   user: string | undefined;
 }
 
+/** Options of one binding check. */
+export interface ResolveOptions {
+  /**
+   * Redacts the refused target in the error and the audit, usually `HopContext.redact`: the values this request sent
+   * on earlier hops, which a redirect target may echo. Without it the target is left as given, since it is then the
+   * caller's own URL; the process redaction set is never used here, as it would confirm a guess of another owner's
+   * value.
+   */
+  redact?: (text: string) => string;
+}
+
 export interface SecretVersion {
   id: string;
   revision: number;
@@ -81,11 +92,16 @@ export class SecretResolver<U> {
     return this.#store.enabled && this.#keyring !== null;
   }
 
-  async resolveForHttp(ref: string, url: string, use: U): Promise<AttachableCredential> {
+  async resolveForHttp(
+    ref: string,
+    url: string,
+    use: U,
+    options?: ResolveOptions,
+  ): Promise<AttachableCredential> {
     const { row, keyring } = await this.#read(ref);
     const binding = row.binding;
     if (binding.kind !== 'http' || !httpBindingMatches(binding, url).ok) {
-      throw await this.#deny(ref, row, describeRequestTarget(url), use);
+      throw await this.#deny(ref, row, describeRequestTarget(url), use, options?.redact);
     }
     const value = this.#open(ref, row, keyring);
     await this.#store.recordUse(row, use);
@@ -104,11 +120,11 @@ export class SecretResolver<U> {
   }
 
   /** Binding check and use record without decrypting, for clients that attach the key themselves. */
-  async checkHttpUse(ref: string, url: string, use: U): Promise<void> {
+  async checkHttpUse(ref: string, url: string, use: U, options?: ResolveOptions): Promise<void> {
     const { row, keyring } = await this.#read(ref);
     const binding = row.binding;
     if (binding.kind !== 'http' || !httpBindingMatches(binding, url).ok) {
-      throw await this.#deny(ref, row, describeRequestTarget(url), use);
+      throw await this.#deny(ref, row, describeRequestTarget(url), use, options?.redact);
     }
     if (!keyring.knows(row.keyId)) {
       throw new SecretUnreadableError(ref);
@@ -152,10 +168,16 @@ export class SecretResolver<U> {
 
   /**
    * The target of a redirect comes from the server's `Location`, which can echo a value sent on an earlier hop: the
-   * audit and the error get it with every remembered value redacted.
+   * audit and the error get it through `redact`, the redactor of that request. An SMTP target is the application's.
    */
-  async #deny(ref: string, row: SecretRow, target: string, use: U): Promise<SecretBindingError> {
-    const safe = sanitize(target);
+  async #deny(
+    ref: string,
+    row: SecretRow,
+    target: string,
+    use: U,
+    redact?: (text: string) => string,
+  ): Promise<SecretBindingError> {
+    const safe = redact ? redact(target) : target;
     await this.#audit?.useDenied(row, safe, use);
     return new SecretBindingError(ref, safe, describeSecretBinding(row.binding));
   }

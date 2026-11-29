@@ -1,8 +1,10 @@
-import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+import { type CredentialProvider, parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   getResolvedSecretValues,
   type HttpSecretBinding,
+  type ResolveOptions,
+  rememberSecretValue,
   SecretBindingError,
   SecretNotFoundError,
   SecretResolver,
@@ -57,27 +59,62 @@ async function rejection(pending: Promise<unknown>): Promise<unknown> {
 
 describe('vault credential providers', () => {
   it('resolves through the vault on every call with the ref, the hop URL and the use', async () => {
-    const calls: Array<[string, string, TestUse]> = [];
+    const calls: Array<[string, string, TestUse, ResolveOptions | undefined]> = [];
     const use: TestUse = { client: 'monitor' };
     const vault = vaultHttpCredential<TestUse>({
       resolver: {
-        resolveForHttp: async (ref, url, u) => {
-          calls.push([ref, url, u]);
+        resolveForHttp: async (ref, url, u, options) => {
+          calls.push([ref, url, u, options]);
           return { placement: 'header', paramName: 'X-Monitor-Token', value: 'vault-tok' };
         },
       },
       ref: 'monitor-token',
       use,
     });
-    expect((await vault(new URL('https://status.example/summary.json'), hopAt(0))).value).toBe('vault-tok');
-    expect((await vault(new URL('https://status.example/summary.json?page=2'), hopAt(0))).value).toBe(
+    const first = hopAt(0, (text) => `first:${text}`);
+    const second = hopAt(1, (text) => `second:${text}`);
+    expect((await vault(new URL('https://status.example/summary.json'), first)).value).toBe('vault-tok');
+    expect((await vault(new URL('https://status.example/summary.json?page=2'), second)).value).toBe(
       'vault-tok',
     );
-    expect(calls).toEqual([
+    expect(calls.map(([ref, url, u]) => [ref, url, u])).toEqual([
       ['monitor-token', 'https://status.example/summary.json', use],
       ['monitor-token', 'https://status.example/summary.json?page=2', use],
     ]);
     expect(calls[0]?.[2]).toBe(use);
+    // Each call redacts with the redactor of its own hop.
+    expect(calls.map(([, , , options]) => options?.redact?.('t'))).toEqual(['first:t', 'second:t']);
+  });
+
+  it('redacts nothing when called without a hop (a JavaScript caller)', async () => {
+    const options: Array<ResolveOptions | undefined> = [];
+    const resolver = {
+      resolveForHttp: async (_ref: string, _url: string, _use: unknown, o?: ResolveOptions) => {
+        options.push(o);
+        return { placement: 'bearer' as const, paramName: null, value: 'vault-tok' };
+      },
+      checkHttpUse: async (_ref: string, _url: string, _use: unknown, o?: ResolveOptions) => {
+        options.push(o);
+      },
+    };
+    const vault = vaultHttpCredential({ resolver, ref: 'monitor-token', use: {} }) as (
+      url: URL,
+    ) => Promise<unknown>;
+    const guard = vaultBindingGuard({ resolver, ref: 'monitor-token', use: {} }) as (
+      url: URL,
+    ) => Promise<void>;
+    await vault(new URL('https://status.example/x'));
+    await guard(new URL('https://status.example/x'));
+    expect(options.map((o) => o?.redact)).toEqual([undefined, undefined]);
+
+    rememberSecretValue('remembered-value-9');
+    const provider = staticHttpCredential({
+      ref: 'legacy-token',
+      value: 'static-value-0009',
+      binding: MONITOR,
+    }) as (url: URL) => Promise<unknown>;
+    const error = await rejection(provider(new URL('https://other.example/remembered-value-9')));
+    expect((error as SecretBindingError).target).toBe('https://other.example/remembered-value-9');
   });
 
   it('lets a missing, denied or disabled secret through as the same error', async () => {
@@ -122,15 +159,18 @@ describe('vault credential providers', () => {
     const use: TestUse = { client: 'llm' };
     const guard = vaultBindingGuard<TestUse>({
       resolver: {
-        checkHttpUse: async (ref, url, u) => {
-          calls.push(`${ref} ${url} ${u.client}`);
+        checkHttpUse: async (ref, url, u, options) => {
+          calls.push(`${ref} ${url} ${u.client} ${options?.redact?.('t')}`);
         },
       },
       ref: 'llm-api-key',
       use,
     });
-    await guard(new URL('https://api.example.com/v1/chat/completions'), hopAt(0));
-    expect(calls).toEqual(['llm-api-key https://api.example.com/v1/chat/completions llm']);
+    await guard(
+      new URL('https://api.example.com/v1/chat/completions'),
+      hopAt(0, (text) => `hop:${text}`),
+    );
+    expect(calls).toEqual(['llm-api-key https://api.example.com/v1/chat/completions llm hop:t']);
   });
 
   it('sends a value from outside the vault only inside its binding and remembers it', async () => {
@@ -262,5 +302,103 @@ describe('vault credential providers', () => {
     expect(b.requests).toEqual([]);
     expect(audit.denied).toEqual([{ row, target: `${b.origin}/v1/chat`, use }]);
     expect(store.uses).toEqual([{ row, use }]);
+  });
+
+  it('redacts a value echoed from an earlier hop into a refused redirect target', async () => {
+    const a = await startServer((req, res) => {
+      // The redirect echoes, in its path, whatever credential this hop received.
+      const sent = req.headers['x-api-key'] ?? req.headers.authorization?.replace('Bearer ', '') ?? 'none';
+      res.writeHead(302, { location: `https://other.example/${sent}` }).end();
+    });
+    const binding: HttpSecretBinding = {
+      kind: 'http',
+      origin: a.origin,
+      pathPrefix: '/v1/',
+      placement: 'header',
+      paramName: 'X-Api-Key',
+    };
+    const keyring = newKeyring();
+    const row = sealRow(keyring, { ref: 'api-token', binding, value: 'echoed-vault-value-1' });
+    const audit = memoryAudit();
+    const resolver = new SecretResolver({ store: memoryStore([row]), keyring, aadFor, audit });
+    const use: TestUse = { client: 'http-step' };
+
+    const viaVault = await rejection(
+      safeFetch(`${a.origin}/v1/start`, undefined, {
+        privateHosts: LOCAL,
+        credentials: [vaultHttpCredential({ resolver, ref: 'api-token', use })],
+      }),
+    );
+    expect(viaVault).toBeInstanceOf(SecretBindingError);
+    expect((viaVault as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+    expect(audit.denied).toEqual([{ row, target: 'https://other.example/[REDACTED]', use }]);
+
+    const viaStatic = await rejection(
+      safeFetch(`${a.origin}/v1/start`, undefined, {
+        privateHosts: LOCAL,
+        credentials: [staticHttpCredential({ ref: 'env-key', value: 'echoed-static-value-1', binding })],
+      }),
+    );
+    expect(viaStatic).toBeInstanceOf(SecretBindingError);
+    expect((viaStatic as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+
+    // An SDK attaches the key itself; the caller names it in redactValues. The guard never decrypts it, so only
+    // this request knows the value.
+    const guarded = sealRow(keyring, { ref: 'llm-api-key', binding, value: 'echoed-sdk-key-0001' });
+    const sdkStore = memoryStore([guarded]);
+    const sdkAudit = memoryAudit();
+    const sdkResolver = new SecretResolver({ store: sdkStore, keyring, aadFor, audit: sdkAudit });
+    const viaGuard = await rejection(
+      safeFetch(
+        `${a.origin}/v1/start`,
+        { headers: { 'X-Api-Key': 'echoed-sdk-key-0001' } },
+        {
+          privateHosts: LOCAL,
+          redactValues: ['echoed-sdk-key-0001'],
+          beforeHop: vaultBindingGuard({ resolver: sdkResolver, ref: 'llm-api-key', use }),
+        },
+      ),
+    );
+    expect(viaGuard).toBeInstanceOf(SecretBindingError);
+    expect((viaGuard as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+    expect(sdkAudit.denied).toEqual([{ row: guarded, target: 'https://other.example/[REDACTED]', use }]);
+    expect(a.requests.map((r) => r.url)).toEqual(['/v1/start', '/v1/start', '/v1/start']);
+  });
+
+  it('redacts a value of another provider of the same request', async () => {
+    // Provider A (the application's own, outside the vault) matches on both hops; B only on hop 0. Hop 1's path
+    // echoes A's value, which only this request knows.
+    const server = await startServer((req, res) => {
+      if (req.url === '/v1/start') {
+        res.writeHead(302, { location: `/v2/${req.headers['x-a-key']}` }).end();
+      } else {
+        res.end('done');
+      }
+    });
+    const providerA: CredentialProvider = async () => ({
+      placement: 'header',
+      paramName: 'X-A-Key',
+      value: 'provider-a-value-1',
+    });
+    const providerB = staticHttpCredential({
+      ref: 'b-key',
+      value: 'provider-b-value-1',
+      binding: {
+        kind: 'http',
+        origin: server.origin,
+        pathPrefix: '/v1/',
+        placement: 'header',
+        paramName: 'X-B-Key',
+      },
+    });
+    const error = await rejection(
+      safeFetch(`${server.origin}/v1/start`, undefined, {
+        privateHosts: LOCAL,
+        credentials: [providerA, providerB],
+      }),
+    );
+    expect(error).toBeInstanceOf(SecretBindingError);
+    expect((error as SecretBindingError).target).toBe(`${server.origin}/v2/[REDACTED]`);
+    expect(server.requests.map((r) => r.url)).toEqual(['/v1/start']);
   });
 });

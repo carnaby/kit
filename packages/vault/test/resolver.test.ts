@@ -105,6 +105,43 @@ describe('SecretResolver', () => {
     expect(store.uses).toEqual([]);
   });
 
+  it('redacts a refused target only with the redactor of the request, never with the process set', async () => {
+    rememberSecretValue('remembered-elsewhere-1');
+    const target = 'https://evil.example/remembered-elsewhere-1/echoed-1';
+    const redact = (text: string) => text.replace('echoed-1', '[REDACTED]');
+    const errors = [
+      await rejection(resolver.resolveForHttp('monitor-token', target, USE)),
+      await rejection(resolver.checkHttpUse('monitor-token', target, USE)),
+      await rejection(resolver.resolveForHttp('monitor-token', target, USE, { redact })),
+      await rejection(resolver.checkHttpUse('monitor-token', target, USE, { redact })),
+      await rejection(resolver.resolveForHttp('monitor-token', target, USE, {})),
+    ];
+    const redacted = 'https://evil.example/remembered-elsewhere-1/[REDACTED]';
+    const expected = [target, target, redacted, redacted, target];
+    expect(errors.map((e) => (e as SecretBindingError).target)).toEqual(expected);
+    expect(errors.map((e, i) => (e as Error).message.includes(expected[i] ?? '?'))).toEqual(
+      expected.map(() => true),
+    );
+    expect(audit.denied.map((d) => d.target)).toEqual(expected);
+  });
+
+  it('leaves an SMTP target as the application gave it', async () => {
+    store.rows.set(
+      'smtp-password',
+      sealRow(keyring, { ref: 'smtp-password', binding: MAIL, value: 'pw-1234' }),
+    );
+    rememberSecretValue('remembered-smtp-user-1');
+    const error = await rejection(
+      resolver.resolveForSmtp(
+        'smtp-password',
+        { host: 'smtp.example.com', port: 587, user: 'remembered-smtp-user-1' },
+        USE,
+      ),
+    );
+    expect((error as SecretBindingError).target).toBe('smtp://remembered-smtp-user-1@smtp.example.com:587');
+    expect(audit.denied.map((d) => d.target)).toEqual(['smtp://remembered-smtp-user-1@smtp.example.com:587']);
+  });
+
   it('checks SMTP bindings by host, port and user', async () => {
     store.rows.set(
       'smtp-password',
