@@ -50,16 +50,17 @@ console.log(response.ok);
 
 ### Options
 
-| Option         | Default    | Meaning                                                                 |
-| -------------- | ---------- | ----------------------------------------------------------------------- |
-| `privateHosts` | required   | The parsed allowlist, or `null` for public addresses only.              |
-| `credentials`  | none       | `CredentialProvider` functions, called on every hop; see "Credentials". |
-| `beforeHop`    | none       | Called with every checked hop URL; see "The final URL".                 |
-| `limits`       | `'strict'` | `'strict'` or `'streaming'`; see "Limits".                              |
-| `maxBytes`     | 5 MB       | `strict` only. Can only be lowered.                                     |
-| `timeoutMs`    | 10 s       | The whole request, body included. In `strict` it can only be lowered.   |
-| `maxRedirects` | 3          | Can only be lowered.                                                    |
-| `userAgent`    | none       | Sent as `User-Agent` unless the caller's headers set one.               |
+| Option         | Default    | Meaning                                                                   |
+| -------------- | ---------- | ------------------------------------------------------------------------- |
+| `privateHosts` | required   | The parsed allowlist, or `null` for public addresses only.                |
+| `credentials`  | none       | `CredentialProvider` functions, called on every hop; see "Credentials".   |
+| `beforeHop`    | none       | Called with every checked hop URL; see "The final URL".                   |
+| `redactValues` | none       | Values you attach yourself, redacted like credentials; see "Credentials". |
+| `limits`       | `'strict'` | `'strict'` or `'streaming'`; see "Limits".                                |
+| `maxBytes`     | 5 MB       | `strict` only. Can only be lowered.                                       |
+| `timeoutMs`    | 10 s       | The whole request, body included. In `strict` it can only be lowered.     |
+| `maxRedirects` | 3          | Can only be lowered.                                                      |
+| `userAgent`    | none       | Sent as `User-Agent` unless the caller's headers set one.                 |
 
 A value that is not a finite number is ignored, so no bad option can lift a cap.
 
@@ -79,6 +80,9 @@ entry and what to write instead.
 | IP address | `192.168.1.20`, `::1`                               | Exactly that address.                           |
 | CIDR range | `192.168.1.0/24`                                    | The range. At least `/8` (IPv4) or `/7` (IPv6). |
 | Port       | `media-app:3000`, `192.168.1.20:8080`, `[::1]:8080` | The entry, on that port only.                   |
+
+An IPv6 address with a port is written in brackets: `[::1]:8443` opens `https://[::1]:8443/` and nothing else on that
+address.
 
 Rules worth knowing:
 
@@ -115,8 +119,12 @@ lookup accepts.
 
 Without an allowlist, or for an IP literal the list does not cover, plain `http` and other ports stop at the URL check
 (`plain_http_not_allowed`, `port_not_allowed`). With an allowlist, a name that is not listed over `http` or on another
-port runs in `lan` mode: it connects only if it resolves to an address the list allows, otherwise it fails with
-`blocked_address` in phase `dns`. A name listed only with other ports gets `port_not_allowed`.
+port runs in `lan` mode: it connects only if it resolves to an address the list allows. If it does not, the error
+depends on the answer. When every refused address is public, the code says what the URL did wrong, in phase `dns`:
+`plain_http_not_allowed` for an `http://` URL (on any port) and `port_not_allowed` for an https URL on another port.
+This holds for a listed name too, when its DNS answers with a public address. When a refused address is private,
+local or a metadata address, the code is `blocked_address`, as it is for an empty answer. A name listed only with
+other ports gets `port_not_allowed` before any lookup.
 
 ## Credentials
 
@@ -146,15 +154,66 @@ console.log(response.status);
 Query secrets are removed again from a redirect that echoes
 them, and attached afresh only if the next hop's provider accepts it.
 
+Both `CredentialProvider` and `HopGuard` (the type of `beforeHop`) receive a second argument, a `HopContext`:
+`{ index, redact }`. `index` is 0 for the address you gave, 1 for the first redirect, and so on. `redact(text)`
+replaces in `text` the values this request sent on earlier hops, plus `redactValues`, in the spellings described
+below. Use it for any text you build from a URL and show to someone else, such as an error message. The first argument
+is still a copy of the hop's URL, so a hook cannot change where the request goes. A function that declares only the
+URL still works.
+
 Put secrets in `credentials`, never in `init.headers`. When a redirect leaves the origin, the caller's own
 `Authorization`, `Cookie` and `Proxy-Authorization` headers are dropped, like native `fetch` does, but any other
 header you set in `init.headers` is sent on to the new origin. Credentials from providers are never carried over:
 each hop asks its providers again.
 
+### Values you attach yourself
+
+Some values are attached by code outside the providers: an `Authorization` header you set in `init.headers`, or a key
+that an SDK adds to the request. Pass them as `redactValues` so that an echo of them is redacted too. They are
+redacted from the response (headers, status text and body), from the `host` of an error, and in `HopContext.redact`,
+exactly as provider values are. An empty string is ignored; anything other than an array of strings fails the request
+with `failed`.
+
+```ts
+import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+
+const apiKey = process.env.API_KEY ?? '';
+
+const response = await safeFetch(
+  'https://api.example.com/v1/items',
+  { headers: { 'x-api-key': apiKey } },
+  { privateHosts: parsePrivateHosts(undefined), redactValues: [apiKey] },
+);
+console.log(response.status);
+```
+
+### What is redacted
+
 The values a request sent are redacted from the response (headers, status text and body) in the spellings a server
 is likely to echo them: as they are, URL-encoded, JSON-escaped and as base64. A partial echo and any other
 transformation (a hash, hex, a value split across fields) is not caught. The companion package
 [`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers that read encrypted secrets bound to their target.
+
+## Checking a URL before saving it
+
+`checkUrl(url, privateHosts)` runs the checks `safeFetch` makes on a URL before it connects, without a request and
+without DNS: the scheme, a user name or password, plain `http`, the port, and an IP literal against the list. It never
+throws. It returns `{ ok: true }` or `{ ok: false, error }`, where `error` is the `SafeFetchError` that `safeFetch`
+would throw for the same input (`hop` 0, phase `url`), so you can show its `code` and `reason` when a user saves
+an address.
+
+```ts
+import { checkUrl, parsePrivateHosts } from '@carnaby/safe-fetch';
+
+const privateHosts = parsePrivateHosts(process.env.ALLOW_PRIVATE_HOSTS);
+
+const result = checkUrl('http://api.example.com/', privateHosts);
+if (!result.ok) console.log(result.error.code, result.error.reason);
+```
+
+`ok: true` is not a promise. The addresses a name resolves to are decided only by the connection, so a name that
+resolves to a forbidden address is refused later, in phase `dns`. `safeFetch` is the authority; `checkUrl` is a quick
+answer for the moment a URL is saved.
 
 ## The final URL
 
@@ -177,12 +236,17 @@ console.log(response.status, finalUrl);
 
 ## Limits
 
-- `limits: 'strict'` (the default): at most 5 MB and 10 s, the body is read in full and redacted of echoed credential
-  values. It is `strict` unless the option is exactly the string `'streaming'`.
+- `limits: 'strict'` (the default): at most 5 MB and 10 s, a 2xx body is read in full and redacted of echoed
+  credential values. It is `strict` unless the option is exactly the string `'streaming'`.
 - `limits: 'streaming'`: a 2xx body is streamed as it is, with no size cap, no redaction and no timeout unless
-  `timeoutMs` sets one. A body of any other status is read up to 64 kB and redacted; without `timeoutMs`, that read
-  is limited to 10 s (`timeout`, phase `response`). Use it for downloads and server-sent events, with credentials you
-  do not mind in the stream.
+  `timeoutMs` sets one. Use it for downloads and server-sent events, with credentials you do not mind in the stream.
+
+A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
+64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut, so a value cut in half at
+the limit is still caught. A larger error body is cut, not `too_large`, and its `content-length` is not compared
+with the limit. If reading it runs out of time (the 10 s default, your `timeoutMs`, or an `AbortSignal.timeout` of
+yours) or the connection drops, you still get the response with its status and redacted headers and an **empty** body;
+nothing already read is returned. Any other abort of your own signal ends in `aborted`.
 
 The address checks, redirect rules, error rewriting and header redaction are the same in both modes. The response is a
 new global `Response`; `content-length`, `content-encoding` and `transfer-encoding` are dropped, because the body is
@@ -210,7 +274,8 @@ Every failure of the request itself is a `SafeFetchError` with a `code`, a gener
   (opening the connection) or `response`. For `timeout` and `aborted`, `response` means the headers had arrived;
 - `host`: a name or IP without path or query, set only for `blocked_address`, `plain_http_not_allowed` and
   `port_not_allowed`. On a redirect hop the host comes from the server's `Location`; a credential value sent on an
-  earlier hop is redacted from it (`[REDACTED].example.com`).
+  earlier hop is redacted from it (`[REDACTED].example.com`);
+- `reason`: set only for `invalid_url` and `redirect_rejected`, see below.
 
 No error carries a URL path, a query, a `cause` or a secret, so it is safe to log. The caller's own abort reason is
 not kept either.
@@ -224,11 +289,27 @@ not kept either.
 | `redirect_rejected`      | A bad `Location`, a redirect from `https` to `http`, or a redirect of a request that is not `GET` or `HEAD`.                       |
 | `too_many_redirects`     | More redirects than `maxRedirects`.                                                                                                |
 | `too_large`              | The body is over `maxBytes` (`strict`).                                                                                            |
-| `timeout`                | `timeoutMs` ran out.                                                                                                               |
-| `aborted`                | Your `AbortSignal` fired.                                                                                                          |
+| `timeout`                | `timeoutMs` ran out, or your own `AbortSignal.timeout(...)` fired.                                                                 |
+| `aborted`                | Your `AbortSignal` was aborted any other way.                                                                                      |
 | `connect_failed`         | No connection was opened (refused, no such host, unreachable). Nothing reached the server.                                         |
 | `connection_lost`        | The connection opened and then broke. The request may have reached the server.                                                     |
 | `failed`                 | Any other failure.                                                                                                                 |
+
+`reason` tells apart the causes behind two codes:
+
+| Code                | `reason`         | Cause                                                          |
+| ------------------- | ---------------- | -------------------------------------------------------------- |
+| `invalid_url`       | `malformed`      | The address cannot be parsed.                                  |
+| `invalid_url`       | `scheme`         | A scheme other than `http` or `https`.                         |
+| `invalid_url`       | `credentials`    | A user name or password in the URL.                            |
+| `invalid_url`       | `request_object` | A `Request` was given to `createSafeFetch`.                    |
+| `redirect_rejected` | `bad_location`   | The `Location` header cannot be parsed.                        |
+| `redirect_rejected` | `downgrade`      | A redirect from `https` to `http`.                             |
+| `redirect_rejected` | `body`           | A redirect of a request with a body, which cannot be repeated. |
+
+All other codes have no `reason`. The complete lists are exported as `SAFE_FETCH_ERROR_CODES`, `SAFE_FETCH_PHASES`
+and `SAFE_FETCH_ERROR_REASONS` (arrays declared `as const`; the types `SafeFetchErrorCode`, `SafeFetchPhase` and
+`SafeFetchErrorReason` are derived from them), for a `switch` the compiler can check or a table of messages.
 
 Errors thrown by your own `beforeHop` or credential providers are not wrapped.
 
@@ -246,7 +327,7 @@ try {
 
 ## Other exports
 
-`isPrivateAddress`, `isMetadataAddress`, `canonicalIp` and `METADATA_ADDRESSES` expose the address classification.
+`checkUrl` is described above. `isPrivateAddress`, `isMetadataAddress`, `canonicalIp` and `METADATA_ADDRESSES` expose the address classification.
 `redactEcho` and `redactEchoJson` apply the echo redaction to your own text or parsed JSON. The `dnsResolver` option
 and the `DnsResolver` type exist for tests; `@carnaby/vault/testing` has a fake resolver.
 

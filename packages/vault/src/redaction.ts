@@ -35,7 +35,10 @@ export function getResolvedSecretValues(): readonly string[] {
   return [...redactionSet()];
 }
 
-/** Replaces every remembered value in `text`, in every spelling `redactEcho` knows. For logs and error texts. */
+/**
+ * Replaces every remembered value in `text`, in every spelling `redactEcho` knows. For the operator's own logs only,
+ * never for text shown to a user of a multi-user app: it would confirm a guess of another user's value.
+ */
 export function sanitize(text: string): string {
   return redactEcho(text, getResolvedSecretValues());
 }

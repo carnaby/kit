@@ -10,7 +10,8 @@ else.
   (AAD), so a row copied to another id, reference, owner or binding no longer opens.
 - Every use is checked on every hop of a request, redirects included, through
   [`@carnaby/safe-fetch`](https://github.com/carnaby/kit/tree/main/packages/safe-fetch).
-- Every decrypted value joins a process-wide set that `sanitize` removes from logs and error texts.
+- Every decrypted value joins a process-wide set that `sanitize` removes from the operator's logs. Text shown to a
+  user is redacted per request instead; see "Redaction".
 
 The package is storage-agnostic: you implement a small `SecretStore` over your own table. Node 24 or newer, ESM only.
 Values are sealed with AES-256-GCM.
@@ -37,8 +38,9 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 `keyringFromEnv` reads the current key and the previous keys (comma-separated), and returns `null` when there is no
 current key. That means the vault is off: a `SecretResolver` given `null` refuses every use with
-`SecretsDisabledError`, so an application without a key still starts. A malformed key throws a
-`SecretsKeyConfigError` that names the variable, never the key.
+`SecretsDisabledError`, so an application without a key still starts. Previous keys without a current key are ignored
+(and not even parsed): the vault stays off, so when you set only `APP_SECRETS_KEY_PREVIOUS` by mistake nothing opens.
+A malformed key throws a `SecretsKeyConfigError` that names the variable, never the key.
 
 ```ts
 import { keyringFromEnv } from '@carnaby/vault';
@@ -67,6 +69,12 @@ label, id, [owner], ref, kind, origin, pathPrefix, placement, paramName, smtpHos
 binding kind are empty strings. A field with a control character or a lone surrogate is refused with a `TypeError`,
 so no value can shift into its neighbour. `label` is your application's domain label: choose it once and never
 change it, because every sealed value depends on it.
+
+**If you already store rows**: a stored field with a control character or a lone surrogate now makes `secretRowAad`
+throw, so such a row can no longer be opened or resealed. The resolver answers it with `SecretUnreadableError`, and
+`rekeyRows` lists it as `unreadable` with the reason `bad_row`. Reject control characters in every binding field
+(reference, origin, path prefix, parameter name, SMTP host and user) when you write a row, and look for existing rows
+with them before you rotate a key.
 
 ```ts
 import { Keyring, type SecretRow, secretRowAad } from '@carnaby/vault';
@@ -98,6 +106,30 @@ The binding module checks what a user typed. `parseHttpBindingUrl` returns the o
 and refuses a URL with credentials, a query, a fragment, a path a server could read differently, or plain `http://`
 (unless you allow that host in `allowPlainHttp`). `secretParamIssue` and `secretValueIssue` return a code, never the
 value. An HTTP value needs at least 8 characters (`SECRET_VALUE_MIN_HTTP`); an SMTP password has to be non-empty, at most 4096 characters, and free of control characters.
+`secretValueIssue` returns the first problem it finds, in this order: empty, too long, too short (HTTP only), control
+characters, then the HTTP-only checks (printable ASCII, a `Bearer ` prefix on a bearer value). So a short value that
+also has a control character reports `value_too_short`.
+
+The binding module has no network rules of its own. `safeFetch` also refuses some addresses that parse fine, such as a
+port other than 443 or plain `http` to a name, unless the allowlist covers them. A binding that `safeFetch` would
+always refuse can never be used, so on the server, after `parseHttpBindingUrl`, check the origin with `checkUrl` from
+`@carnaby/safe-fetch` and do not store the binding when it fails:
+
+```ts
+import { checkUrl, parsePrivateHosts } from '@carnaby/safe-fetch';
+import { parseHttpBindingUrl } from '@carnaby/vault';
+
+const privateHosts = parsePrivateHosts(process.env.ALLOW_PRIVATE_HOSTS);
+
+export function checkedBindingUrl(address: string): { origin: string; pathPrefix: string } {
+  const { origin, pathPrefix } = parseHttpBindingUrl(address);
+  const reachable = checkUrl(origin, privateHosts);
+  if (!reachable.ok) throw new Error(`This address cannot be used: ${reachable.error.code}`);
+  return { origin, pathPrefix };
+}
+```
+
+`checkUrl` does no DNS, so it cannot tell where a name points; `safeFetch` decides that on every request.
 
 ```ts
 import {
@@ -204,6 +236,9 @@ If one table holds the secrets of several users, add an `owner` column (`NOT NUL
 it as `SecretRow.owner`, and make the reference unique per owner: replace `UNIQUE (ref)` with `UNIQUE (owner, ref)`.
 Scoping reads to the right owner is the store's job: `get(ref)` must only find that user's rows.
 
+In an application with several users, build **one store and one resolver per owner**, bound to that owner's id: the
+store then cannot return another user's row whatever `ref` it is asked for.
+
 The binding columns are never updated after creation. Changing one would make the stored value unreadable anyway,
 because they are part of the AAD; to move a secret to another target, create a new one.
 
@@ -264,9 +299,10 @@ export function secretStore(query: Query, enabled: boolean): SecretStore<Use> {
 ```
 
 `SecretStore.recordUse` and `AuditSink.useDenied` receive the whole row. Persist its `id`, `ref` and your use context,
-never `row.sealed`. `useDenied` also gets the `target` that was refused (origin and path, no query); for an SMTP secret it is `smtp://user@host:port`.
-A redirect target comes from the server, which may echo a secret in it, so every value in the redaction set is
-replaced in `target` (see "Redaction"), here and in `SecretBindingError`.
+never `row.sealed`. `recordUse` is called on every hop that uses the secret, so a request with two redirects inside the
+binding records three uses. `useDenied` also gets the `target` that was refused (origin and path, no query); for an SMTP
+secret it is `smtp://user@host:port`. A redirect target comes from the server, which may echo a secret in it, so the
+target is redacted of the values this request sent (see "Redaction"), here and in `SecretBindingError`.
 
 ## Using a secret
 
@@ -325,21 +361,59 @@ Related helpers:
 - `resolver.getVersion(ref)` returns `{ id, revision, binding }` without decrypting.
 - `isSecretError(error)` recognises the four secret errors (`SECRET_NOT_FOUND`, `SECRET_UNREADABLE`,
   `SECRET_BINDING_MISMATCH`, `SECRETS_DISABLED`) by their `code`, which survives a bundler that duplicates the classes.
-  A `SecretBindingError` names the `target` without a query and what the secret `allowed`.
+  The codes are listed in `SECRET_ERROR_CODES`. A `SecretBindingError` names the `target` (origin and path, without a
+  query) and what the secret `allowed`, so its message tells the person who sees it where the request went: show it
+  only to the person whose request it was.
+- When `aadFor` throws while a secret is opened, the resolver throws a `SecretUnreadableError`, without the original
+  error, which could quote the row.
+
+`resolveForHttp(ref, url, use, options?)` and `checkHttpUse(ref, url, use, options?)` take `ResolveOptions`, a
+`redact?: (text: string) => string` function. It is applied to the `target` of a refusal, in the `SecretBindingError`
+and in the `useDenied` audit. Without it nothing is redacted, because the target is then the URL your own code gave.
+`vaultHttpCredential`, `vaultBindingGuard` and `staticHttpCredential` pass `HopContext.redact` of the request for you,
+so with them a value that an earlier hop sent and a redirect echoed into the next target is replaced in the error and
+the audit. Call the resolver directly with `redact` only when you drive it yourself.
+
+The lists of codes of the binding module are exported as arrays: `BINDING_INPUT_ISSUES` (`SecretBindingInputError`
+codes), `SECRET_PARAM_ISSUES`, `SECRET_VALUE_ISSUES` and `HTTP_BINDING_MISMATCHES`, all also from
+`@carnaby/vault/binding`, and `REKEY_UNREADABLE_REASONS` below.
 
 ### Redaction
 
-Every value the resolver decrypts, and every value `staticHttpCredential` sends, is added to a process-wide set (values
-shorter than 4 characters are skipped). `sanitize(text)` replaces them in every spelling `safeFetch` knows, so it can be
-applied to log lines and error messages. The set is never emptied, also after a secret is replaced.
+There are two kinds of redaction, for two audiences.
+
+- **Per request, for what a user can see.** Errors and audit entries of a request are redacted only of the values that
+  this request sent on earlier hops (and `redactValues` of `safeFetch`). A user of a multi-user application can send a
+  request to an address of their choosing and read the error, so redacting every secret in the process there would
+  tell them, with a `[REDACTED]`, that their guess of someone else's value is right.
+- **Process-wide, for the operator.** Every value the resolver decrypts, and every value `staticHttpCredential` sends,
+  is added to a process-wide set (values shorter than 4 characters are skipped). `sanitize(text)` replaces them in
+  every spelling `safeFetch` knows. Use it on your own log lines only. **Never use `sanitize` on a text that a user of
+  a multi-user application can see**: it is an oracle for the values of other users. `rememberSecretValue` and
+  `getResolvedSecretValues` belong to the same set. It is never emptied, also after a secret is replaced.
+
+In a response body, `safeFetch` rewrites JSON as JSON only when the `content-type` contains `json`; any other body is
+redacted as plain text.
 
 ## Rotating the key
 
 Set the new key as the current one and move the old key to the previous ones; reads use whichever key a row names. Then
 reseal the rows. `rekeyRows` is pure: it opens each row sealed under an older key and seals it again with the current key,
-under the same AAD. It returns what to write back and the rows it could not reseal, each with its `keyId` and a
-`reason`: `unknown_key` (the key is not configured), `not_openable` (damaged ciphertext or a changed AAD) or `bad_row`
-(`aadFor` threw, so the row is malformed).
+under the same AAD. It returns a `RekeyResult`:
+
+- `updated`: `{ id, fromKeyId, keyId, sealed }` for each row resealed. Write `keyId` and `sealed` back to the row with
+  that `id`; `fromKeyId` is the key it had, for your log.
+- `unreadable`: `{ id, keyId, reason }` for each row it could not reseal. These rows are left untouched. The reasons
+  are listed in `REKEY_UNREADABLE_REASONS`.
+
+| `reason`       | Meaning                                                            | What to do                                                                                 |
+| -------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `unknown_key`  | The row's key is not in the keyring.                               | Add that key to the previous keys. Do not remove an old key while rows still name it.      |
+| `not_openable` | The key is known, but the value does not open.                     | The ciphertext is damaged or the AAD changed (a column, the label). Restore from a backup. |
+| `bad_row`      | `aadFor` threw: a field has a control character or lone surrogate. | Fix the stored field, or ask the owner to create the secret again.                         |
+
+One bad row never stops the others from being resealed. The `aadFor` error itself is not returned, because it may
+quote the row.
 
 Do the read and the write in **one transaction**, and lock the rows you read (`SELECT ... FOR UPDATE` on PostgreSQL; on SQLite start the transaction with `BEGIN IMMEDIATE`), so
 a secret replaced meanwhile is not overwritten with a stale value.
