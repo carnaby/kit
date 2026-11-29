@@ -262,6 +262,37 @@ describe('limits, errors and echo redaction', () => {
     expect(error.cause).toBeUndefined();
   });
 
+  it('reports a caller AbortSignal.timeout as timeout', async () => {
+    const server = await startServer((_req, res) => {
+      setTimeout(() => res.end('late'), 300);
+    });
+    const error = await failure(
+      safeFetch(`${server.origin}/slow`, { signal: AbortSignal.timeout(50) }, { privateHosts: LOCAL }),
+    );
+    expect(error).toMatchObject({ code: 'timeout', message: 'Request timed out' });
+  });
+
+  it('reports an expired caller timeout and a combined caller signal by their reason', async () => {
+    const server = await startServer(() => undefined);
+    const expired = AbortSignal.timeout(0);
+    await new Promise((done) => setTimeout(done, 20));
+    const before = await failure(
+      safeFetch(`${server.origin}/x`, { signal: expired }, { privateHosts: LOCAL }),
+    );
+    expect(before.code).toBe('timeout');
+    const controller = new AbortController();
+    const combined = AbortSignal.any([AbortSignal.timeout(50), controller.signal]);
+    const late = await failure(
+      safeFetch(`${server.origin}/slow`, { signal: combined }, { privateHosts: LOCAL }),
+    );
+    expect(late.code).toBe('timeout');
+    const other = new AbortController();
+    const quick = AbortSignal.any([AbortSignal.timeout(5000), other.signal]);
+    const pending = failure(safeFetch(`${server.origin}/slow`, { signal: quick }, { privateHosts: LOCAL }));
+    other.abort();
+    expect((await pending).code).toBe('aborted');
+  });
+
   it('reports a caller abort as aborted whatever reason it carries, and an aborted signal before the start', async () => {
     const server = await startServer(() => undefined);
     const controller = new AbortController();
@@ -272,11 +303,6 @@ describe('limits, errors and echo redaction', () => {
     const error = await pending;
     expect(error).toMatchObject({ code: 'aborted', hop: 0 });
     expect(printed(error)).not.toContain('secret-reason-1');
-    // A caller's own timeout signal is still the caller's abort, not ours.
-    const own = await failure(
-      safeFetch(`${server.origin}/slow`, { signal: AbortSignal.timeout(30) }, { privateHosts: LOCAL }),
-    );
-    expect(own.code).toBe('aborted');
     const before = await failure(
       safeFetch(`${server.origin}/slow`, { signal: AbortSignal.abort() }, { privateHosts: LOCAL }),
     );

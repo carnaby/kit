@@ -48,7 +48,14 @@ export function combineSignals(caller: AbortSignal | undefined, timeoutMs: numbe
     signal,
     stopped: () => {
       if (!signal?.aborted) return undefined;
-      return timer?.aborted && signal.reason === timer.reason ? 'timeout' : 'aborted';
+      if (timer?.aborted && signal.reason === timer.reason) return 'timeout';
+      // A caller's own `AbortSignal.timeout()`, alone or inside `AbortSignal.any()`, is a timeout too.
+      const reason: unknown = signal.reason;
+      return typeof reason === 'object' &&
+        reason !== null &&
+        (reason as { name?: unknown }).name === 'TimeoutError'
+        ? 'timeout'
+        : 'aborted';
     },
   };
 }

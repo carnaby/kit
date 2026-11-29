@@ -6,7 +6,12 @@ import { lookup as dnsLookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
 import { Agent, type Dispatcher } from 'undici';
 import { isMetadataAddress, isPrivateAddress } from './addresses.ts';
-import { BLOCKED_ADDRESS_MESSAGE, SafeFetchError, type SafeFetchErrorCode } from './errors.ts';
+import {
+  BLOCKED_ADDRESS_MESSAGE,
+  SafeFetchError,
+  type SafeFetchErrorCode,
+  type SafeFetchErrorReason,
+} from './errors.ts';
 import type { PrivateHosts } from './private-hosts.ts';
 import type { DnsResolver } from './types.ts';
 
@@ -35,12 +40,13 @@ const MESSAGES = {
   downgrade: 'Redirect from https:// to http:// was stopped',
 } as const;
 
-function refuse(code: SafeFetchErrorCode, message: string, hop: number, host?: string): SafeFetchError {
-  return new SafeFetchError(
-    code,
-    message,
-    host === undefined ? { hop, phase: 'url' } : { hop, phase: 'url', host },
-  );
+function refuse(
+  code: SafeFetchErrorCode,
+  message: string,
+  hop: number,
+  extra: { host?: string; reason?: SafeFetchErrorReason } = {},
+): SafeFetchError {
+  return new SafeFetchError(code, message, { hop, phase: 'url', ...extra });
 }
 
 /**
@@ -53,29 +59,31 @@ export function checkUrl(raw: string | URL, privateHosts: PrivateHosts | null, i
   try {
     url = new URL(String(raw));
   } catch {
-    throw refuse('invalid_url', MESSAGES.invalid, index);
+    throw refuse('invalid_url', MESSAGES.invalid, index, { reason: 'malformed' });
   }
   const plain = url.protocol === 'http:';
-  if (url.protocol !== 'https:' && !plain) throw refuse('invalid_url', MESSAGES.scheme, index);
+  if (url.protocol !== 'https:' && !plain)
+    throw refuse('invalid_url', MESSAGES.scheme, index, { reason: 'scheme' });
   const host = url.hostname.replace(/^\[|\]$/g, '');
   // Before the credentials check, so a public instance answers every plain http:// URL the same way.
-  if (!privateHosts && plain) throw refuse('plain_http_not_allowed', MESSAGES.plainHttp, index, host);
-  if (url.username || url.password) throw refuse('invalid_url', MESSAGES.credentials, index);
+  if (!privateHosts && plain) throw refuse('plain_http_not_allowed', MESSAGES.plainHttp, index, { host });
+  if (url.username || url.password)
+    throw refuse('invalid_url', MESSAGES.credentials, index, { reason: 'credentials' });
   const port = url.port === '' ? (plain ? 80 : 443) : Number(url.port);
   const otherPort = port !== 443;
   const literal = isIP(host) !== 0;
   const hop = (mode: HopMode): Hop => ({ url, mode, index });
 
   if (!privateHosts) {
-    if (otherPort) throw refuse('port_not_allowed', MESSAGES.port, index, host);
-    if (literal && isPrivateAddress(host)) throw refuse('blocked_address', MESSAGES.blocked, index, host);
+    if (otherPort) throw refuse('port_not_allowed', MESSAGES.port, index, { host });
+    if (literal && isPrivateAddress(host)) throw refuse('blocked_address', MESSAGES.blocked, index, { host });
     return hop('public');
   }
   if (literal) {
     if (privateHosts.listsHost(host, port)) return hop('lan');
-    if (isPrivateAddress(host)) throw refuse('blocked_address', MESSAGES.blocked, index, host);
-    if (plain) throw refuse('plain_http_not_allowed', MESSAGES.plainHttp, index, host);
-    if (otherPort) throw refuse('port_not_allowed', MESSAGES.port, index, host);
+    if (isPrivateAddress(host)) throw refuse('blocked_address', MESSAGES.blocked, index, { host });
+    if (plain) throw refuse('plain_http_not_allowed', MESSAGES.plainHttp, index, { host });
+    if (otherPort) throw refuse('port_not_allowed', MESSAGES.port, index, { host });
     return hop('public');
   }
   // A name listed without a port, or not by name at all, is left to the lookup. A `name:port` entry is enforced
@@ -83,7 +91,7 @@ export function checkUrl(raw: string | URL, privateHosts: PrivateHosts | null, i
   // stays on the list's addresses.
   const ports = privateHosts.namePorts(host);
   if (ports === null || ports === 'any') return hop(plain || otherPort ? 'lan' : 'mixed');
-  if (!ports.includes(port)) throw refuse('port_not_allowed', MESSAGES.port, index, host);
+  if (!ports.includes(port)) throw refuse('port_not_allowed', MESSAGES.port, index, { host });
   return hop(plain ? 'lan' : 'mixed');
 }
 
@@ -94,10 +102,10 @@ export function redirectTarget(from: Hop, location: string, privateHosts: Privat
   try {
     target = new URL(location, from.url);
   } catch {
-    throw refuse('redirect_rejected', MESSAGES.badRedirect, index);
+    throw refuse('redirect_rejected', MESSAGES.badRedirect, index, { reason: 'bad_location' });
   }
   if (from.url.protocol === 'https:' && target.protocol === 'http:')
-    throw refuse('redirect_rejected', MESSAGES.downgrade, index);
+    throw refuse('redirect_rejected', MESSAGES.downgrade, index, { reason: 'downgrade' });
   return checkUrl(target, privateHosts, index);
 }
 

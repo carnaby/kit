@@ -173,6 +173,25 @@ describe('the guarded lookup', () => {
 });
 
 describe('URL checks', () => {
+  it('gives every invalid_url and redirect_rejected refusal its reason', () => {
+    const first = checkUrl('https://example.com/', null, 0);
+    for (const [run, extra] of [
+      [() => checkUrl('not a url', null, 0), { code: 'invalid_url', reason: 'malformed' }],
+      [() => checkUrl('ftp://example.com/', null, 0), { code: 'invalid_url', reason: 'scheme' }],
+      [() => checkUrl('https://u:p@example.com/', null, 0), { code: 'invalid_url', reason: 'credentials' }],
+      [
+        () => redirectTarget(first, 'http://[', null),
+        { code: 'redirect_rejected', reason: 'bad_location', hop: 1 },
+      ],
+      [
+        () => redirectTarget(first, 'http://example.com/', parse('example.com')),
+        { code: 'redirect_rejected', reason: 'downgrade', hop: 1 },
+      ],
+    ] as const) {
+      expect(run).toThrow(refusal(extra.code, { ...extra, phase: 'url' }));
+    }
+  });
+
   it('answers like a public instance without a list', () => {
     expect(() => checkUrl('http://example.com/data.json', null, 0)).toThrow(
       refusal('plain_http_not_allowed', { host: 'example.com' }),

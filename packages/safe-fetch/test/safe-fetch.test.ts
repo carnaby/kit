@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { rewriteError } from '../src/errors.ts';
+import {
+  rewriteError,
+  SAFE_FETCH_ERROR_CODES,
+  SAFE_FETCH_ERROR_REASONS,
+  SAFE_FETCH_PHASES,
+} from '../src/errors.ts';
 import {
   type AttachableCredential,
   type CredentialProvider,
@@ -235,6 +240,56 @@ describe('credential attachment and redirects', () => {
       }),
     ).rejects.toBe(own);
     expect(server.requests).toHaveLength(0);
+  });
+
+  it('marks a redirect of a request with a body with reason body', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(302, { location: '/next' });
+      res.end();
+    });
+    await expect(
+      safeFetch(`${server.origin}/post`, { method: 'POST', body: '{}' }, { privateHosts: LOCAL }),
+    ).rejects.toMatchObject({ code: 'redirect_rejected', reason: 'body' });
+  });
+
+  it('marks a Request object as invalid_url with reason request_object', async () => {
+    const guarded = createSafeFetch({ privateHosts: LOCAL });
+    await expect(guarded(new Request('https://example.com/'))).rejects.toMatchObject({
+      code: 'invalid_url',
+      reason: 'request_object',
+    });
+  });
+
+  it('exports complete code, phase and reason lists', () => {
+    expect(SAFE_FETCH_ERROR_CODES).toEqual([
+      'invalid_url',
+      'plain_http_not_allowed',
+      'port_not_allowed',
+      'blocked_address',
+      'redirect_rejected',
+      'too_many_redirects',
+      'too_large',
+      'timeout',
+      'aborted',
+      'connect_failed',
+      'connection_lost',
+      'failed',
+    ]);
+    expect(SAFE_FETCH_PHASES).toEqual(['url', 'dns', 'connect', 'response']);
+    expect(SAFE_FETCH_ERROR_REASONS).toEqual([
+      'malformed',
+      'scheme',
+      'credentials',
+      'request_object',
+      'bad_location',
+      'downgrade',
+      'body',
+    ]);
+    for (const list of [SAFE_FETCH_ERROR_CODES, SAFE_FETCH_PHASES, SAFE_FETCH_ERROR_REASONS]) {
+      expect(new Set(list).size).toBe(list.length);
+    }
+    const plain = new SafeFetchError('failed', 'Request failed', { hop: 0, phase: 'response' });
+    expect('reason' in plain).toBe(false);
   });
 
   it('never follows a redirect of a request with a body and caps redirects at 3', async () => {

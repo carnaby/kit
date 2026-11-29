@@ -262,6 +262,7 @@ export async function safeFetch(
         throw new SafeFetchError('redirect_rejected', 'A redirect of a request with a body is not followed', {
           hop: current.index,
           phase: 'response',
+          reason: 'body',
         });
       }
       if (current.index >= maxRedirects) {
@@ -303,6 +304,7 @@ export function createSafeFetch(options: SafeFetchOptions): typeof fetch {
         {
           hop: 0,
           phase: 'url',
+          reason: 'request_object',
         },
       );
     }

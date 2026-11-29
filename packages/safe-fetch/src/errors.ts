@@ -1,41 +1,64 @@
-export type SafeFetchErrorCode =
-  | 'invalid_url'
-  | 'plain_http_not_allowed'
-  | 'port_not_allowed'
-  | 'blocked_address'
-  | 'redirect_rejected'
-  | 'too_many_redirects'
-  | 'too_large'
-  | 'timeout'
-  | 'aborted'
-  | 'connect_failed'
-  | 'connection_lost'
-  | 'failed';
+export const SAFE_FETCH_ERROR_CODES = [
+  'invalid_url',
+  'plain_http_not_allowed',
+  'port_not_allowed',
+  'blocked_address',
+  'redirect_rejected',
+  'too_many_redirects',
+  'too_large',
+  'timeout',
+  'aborted',
+  'connect_failed',
+  'connection_lost',
+  'failed',
+] as const;
+export type SafeFetchErrorCode = (typeof SAFE_FETCH_ERROR_CODES)[number];
 
 /**
  * Where a request stopped: `url` the checks on an address before any connection, `dns` the DNS answer inside the
  * socket lookup, `connect` opening the connection, `response` the answer. For `timeout` and `aborted`, `response`
  * means the headers had arrived (the body was being read) and `connect` anything before them.
  */
-export type SafeFetchPhase = 'url' | 'dns' | 'connect' | 'response';
+export const SAFE_FETCH_PHASES = ['url', 'dns', 'connect', 'response'] as const;
+export type SafeFetchPhase = (typeof SAFE_FETCH_PHASES)[number];
+
+/**
+ * Why an `invalid_url` or `redirect_rejected` request was refused: `malformed` an address that does not parse,
+ * `scheme` one that is not http(s), `credentials` one with a user name or password, `request_object` a `Request`
+ * given instead of a URL; on a redirect, `bad_location` a `Location` that does not parse, `downgrade` a redirect
+ * from https:// to http://, `body` a redirect of a request with a body.
+ */
+export const SAFE_FETCH_ERROR_REASONS = [
+  'malformed',
+  'scheme',
+  'credentials',
+  'request_object',
+  'bad_location',
+  'downgrade',
+  'body',
+] as const;
+export type SafeFetchErrorReason = (typeof SAFE_FETCH_ERROR_REASONS)[number];
 
 export interface SafeFetchErrorDetails {
   hop: number;
   phase: SafeFetchPhase;
   host?: string;
+  reason?: SafeFetchErrorReason;
 }
 
 /**
  * A refused or failed request, safe to log: a generic English message and never a `cause`, a URL or a value.
  * `hop` is 0 for the address the caller gave and counts the redirects after it. `host` (a name or an IP, without
  * path or query) is set for `blocked_address`, `plain_http_not_allowed` and `port_not_allowed`; on a redirect hop, a
- * credential value sent on an earlier hop is redacted from it.
+ * credential value sent on an earlier hop is redacted from it. `reason` is set for `invalid_url` and
+ * `redirect_rejected` only.
  */
 export class SafeFetchError extends Error {
   readonly code: SafeFetchErrorCode;
   readonly hop: number;
   readonly phase: SafeFetchPhase;
   declare readonly host?: string;
+  declare readonly reason?: SafeFetchErrorReason;
 
   constructor(code: SafeFetchErrorCode, message: string, details: SafeFetchErrorDetails) {
     super(message);
@@ -44,6 +67,7 @@ export class SafeFetchError extends Error {
     this.hop = details.hop;
     this.phase = details.phase;
     if (details.host !== undefined) this.host = details.host;
+    if (details.reason !== undefined) this.reason = details.reason;
   }
 }
 
