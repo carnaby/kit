@@ -2,8 +2,8 @@
  * The limits of a request and the response the caller gets: always a new global `Response` without `url`, with
  * echoed values redacted from its headers and status text, and a body read and redacted (2xx in `strict`), streamed
  * as it is (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in both modes). Every read
- * error leaves as a `SafeFetchError`, except a timeout or a lost connection while an error body is read: that
- * response keeps its status and headers with an empty body.
+ * error leaves as a `SafeFetchError`, except while an error body is read: then any failure but the caller's abort
+ * gives the response its status and headers with an empty body.
  */
 import type { fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError, type StopReason } from './errors.ts';
@@ -163,6 +163,16 @@ function cutBytes(text: string, max: number): string {
 }
 
 /**
+ * A redacted body within `limit` bytes: redaction can make a body longer than it was read. A body that is only the
+ * redaction marker is kept whole or, past a `limit` lower than the marker, dropped.
+ */
+function withinLimit(body: Buffer | string, limit: number): Buffer | string {
+  if (typeof body !== 'string') return body;
+  if (body === REDACTED) return Buffer.byteLength(body, 'utf8') <= limit ? body : '';
+  return cutBytes(body, limit);
+}
+
+/**
  * An error body cut to `limit` bytes, redacted before the cut: `limit + slack` bytes are read, so every echo that
  * reaches into the first `limit` bytes is seen whole. Only an echo cut off at the end of what was read can stay
  * partly unredacted; it lies in the last `slack` bytes, which are dropped.
@@ -176,11 +186,11 @@ async function truncatedErrorBody(
 ): Promise<Buffer | string> {
   const slack = SLACK_PER_VALUE_BYTE * Math.max(0, ...values.map((v) => Buffer.byteLength(v, 'utf8')));
   const { bytes, cut } = await readCapped(body, limit + slack, false, context.hop, context.deadline);
-  if (bytes.length <= limit) return redactedBody(bytes, redactor, context.contentType);
+  if (bytes.length <= limit) return withinLimit(redactedBody(bytes, redactor, context.contentType), limit);
   const text = bytes.toString('utf8');
   if (!redactor.contains(text)) return bytes.subarray(0, limit);
   const redacted = redactor.text(text);
-  if (redacted === REDACTED) return redacted;
+  if (redacted === REDACTED) return withinLimit(redacted, limit);
   return cutBytes(redacted, cut ? Math.min(limit, Buffer.byteLength(redacted, 'utf8') - slack) : limit);
 }
 
@@ -251,11 +261,11 @@ export async function finalizeResponse(
               : AbortSignal.timeout(context.errorBodyTimeoutMs),
         });
       } catch (error) {
-        // A body that ran out of time (ours, the error body's or the caller's `AbortSignal.timeout`) or lost its
-        // connection is dropped whole, nothing read before the failure goes out, so the status still reaches the
-        // caller. The caller's own abort stays `aborted`.
+        // A body that fails to read for any reason (ours, the error body's or the caller's `AbortSignal.timeout`, a
+        // lost connection, a body that does not decode) is dropped whole, nothing read before the failure goes out,
+        // so the status still reaches the caller. Only the caller's own abort stays an error, `aborted`.
         const failed = fail(error);
-        if (failed.code === 'timeout' || failed.code === 'connection_lost') return new Response(null, init);
+        if (failed.code !== 'aborted') return new Response(null, init);
         throw failed;
       }
       return new Response(truncated, init);

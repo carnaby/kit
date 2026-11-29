@@ -297,15 +297,15 @@ not kept either.
 
 `reason` tells apart the causes behind two codes:
 
-| Code                | `reason`         | Cause                                                          |
-| ------------------- | ---------------- | -------------------------------------------------------------- |
-| `invalid_url`       | `malformed`      | The address cannot be parsed.                                  |
-| `invalid_url`       | `scheme`         | A scheme other than `http` or `https`.                         |
-| `invalid_url`       | `credentials`    | A user name or password in the URL.                            |
-| `invalid_url`       | `request_object` | A `Request` was given to `createSafeFetch`.                    |
-| `redirect_rejected` | `bad_location`   | The `Location` header cannot be parsed.                        |
-| `redirect_rejected` | `downgrade`      | A redirect from `https` to `http`.                             |
-| `redirect_rejected` | `body`           | A redirect of a request with a body, which cannot be repeated. |
+| Code                | `reason`         | Cause                                                                   |
+| ------------------- | ---------------- | ----------------------------------------------------------------------- |
+| `invalid_url`       | `malformed`      | The address cannot be parsed.                                           |
+| `invalid_url`       | `scheme`         | A scheme other than `http` or `https`.                                  |
+| `invalid_url`       | `credentials`    | A user name or password in the URL.                                     |
+| `invalid_url`       | `request_object` | A `Request` was given to `createSafeFetch`.                             |
+| `redirect_rejected` | `bad_location`   | The `Location` header cannot be parsed.                                 |
+| `redirect_rejected` | `downgrade`      | A redirect from `https` to `http`.                                      |
+| `redirect_rejected` | `method`         | A redirect of a request that is not GET or HEAD, which is not repeated. |
 
 All other codes have no `reason`. The complete lists are exported as `SAFE_FETCH_ERROR_CODES`, `SAFE_FETCH_PHASES`
 and `SAFE_FETCH_ERROR_REASONS` (arrays declared `as const`; the types `SafeFetchErrorCode`, `SafeFetchPhase` and

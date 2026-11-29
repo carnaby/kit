@@ -41,9 +41,9 @@ export interface SafeFetchOptions {
    * `strict` (the default): at most 5 MB and 10 s (both only lowerable), the body read and redacted of echoed
    * credential values. `streaming`: a 2xx body is streamed as it is (no cap, no redaction, no timeout unless
    * `timeoutMs` sets one). In both, a body outside 2xx is redacted first and then cut to 64 kB (in `strict` to
-   * `min(maxBytes, 64 kB)`), read within 10 s when `timeoutMs` is not set; when reading it times out or the
-   * connection drops, the response keeps its status and redacted headers with an empty body, while a caller's abort
-   * stays `aborted`. The address checks, redirects, error rewriting and header redaction are the same in both.
+   * `min(maxBytes, 64 kB)`), read within 10 s when `timeoutMs` is not set; when reading it fails for any reason (a
+   * timeout, a lost connection, a body that does not decode), the response keeps its status and redacted headers
+   * with an empty body, while a caller's abort stays `aborted`. The address checks, redirects, error rewriting and header redaction are the same in both.
    */
   limits?: 'strict' | 'streaming';
   /**
@@ -238,7 +238,7 @@ const hostOf = (url: URL): string => url.hostname.replace(/^\[|\]$/g, '');
 
 /**
  * Fetches a URL with the address checks on every hop, the caller's credentials attached only to the hops their
- * providers accept, and redirects followed by hand (at most 3, never for a request with a body). Errors thrown by
+ * providers accept, and redirects followed by hand (at most 3, never for a request that is not GET or HEAD). Errors thrown by
  * `beforeHop` or a credential provider leave unchanged; every other failure is a `SafeFetchError`.
  */
 export async function safeFetch(
@@ -316,11 +316,15 @@ export async function safeFetch(
 
       await response.body?.cancel().catch(() => undefined);
       if (!canFollow) {
-        throw new SafeFetchError('redirect_rejected', 'A redirect of a request with a body is not followed', {
-          hop: current.index,
-          phase: 'response',
-          reason: 'body',
-        });
+        throw new SafeFetchError(
+          'redirect_rejected',
+          'A redirect of a request that is not GET or HEAD is not followed',
+          {
+            hop: current.index,
+            phase: 'response',
+            reason: 'method',
+          },
+        );
       }
       if (current.index >= maxRedirects) {
         throw new SafeFetchError('too_many_redirects', 'Too many redirects', {

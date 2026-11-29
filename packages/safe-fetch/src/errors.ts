@@ -26,7 +26,7 @@ export type SafeFetchPhase = (typeof SAFE_FETCH_PHASES)[number];
  * Why an `invalid_url` or `redirect_rejected` request was refused: `malformed` an address that does not parse,
  * `scheme` one that is not http(s), `credentials` one with a user name or password, `request_object` a `Request`
  * given instead of a URL; on a redirect, `bad_location` a `Location` that does not parse, `downgrade` a redirect
- * from https:// to http://, `body` a redirect of a request with a body.
+ * from https:// to http://, `method` a redirect of a request that is not GET or HEAD.
  */
 export const SAFE_FETCH_ERROR_REASONS = [
   'malformed',
@@ -35,7 +35,7 @@ export const SAFE_FETCH_ERROR_REASONS = [
   'request_object',
   'bad_location',
   'downgrade',
-  'body',
+  'method',
 ] as const;
 export type SafeFetchErrorReason = (typeof SAFE_FETCH_ERROR_REASONS)[number];
 

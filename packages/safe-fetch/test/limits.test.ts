@@ -854,6 +854,48 @@ describe('error bodies', () => {
     }
   });
 
+  it('returns an empty error body when it fails to decode', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'x-kept': 'yes' });
+      res.end('this is not gzip at all');
+    });
+    for (const limits of ['strict', 'streaming'] as const) {
+      const res = await safeFetch(`${server.origin}/bad-gzip`, undefined, { privateHosts: LOCAL, limits });
+      expect(res.status, limits).toBe(500);
+      expect(res.headers.get('x-kept'), limits).toBe('yes');
+      expect(await res.text(), limits).toBe('');
+    }
+  });
+
+  it('never returns an error body above a maxBytes lower than the redaction marker', async () => {
+    const long = 'tiny-limit-token-0001';
+    const short = 'k1234';
+    const bodies: Record<string, string> = {
+      '/whole': long,
+      '/short': short,
+      '/json': `{"a":"${short}"}`,
+    };
+    const server = await startServer((req, res) => {
+      res.writeHead(500, { 'content-type': req.url === '/json' ? 'application/json' : 'text/plain' });
+      res.end(bodies[req.url ?? ''] ?? '');
+    });
+    for (const [path, value] of [
+      ['/whole', long],
+      ['/short', short],
+      ['/json', short],
+    ] as const) {
+      const res = await safeFetch(`${server.origin}${path}`, undefined, {
+        privateHosts: LOCAL,
+        maxBytes: 5,
+        credentials: [boundCredential(server.origin, value)],
+      });
+      expect(res.status, path).toBe(500);
+      const text = await res.text();
+      expect(Buffer.byteLength(text), path).toBeLessThanOrEqual(5);
+      expect(text, path).not.toContain(value);
+    }
+  });
+
   it('redacts an echo at the cut of a strict error body', async () => {
     await expectStraddlingEchoRedacted('strict');
   });

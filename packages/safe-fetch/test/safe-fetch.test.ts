@@ -243,14 +243,14 @@ describe('credential attachment and redirects', () => {
     expect(server.requests).toHaveLength(0);
   });
 
-  it('marks a redirect of a request with a body with reason body', async () => {
+  it('marks a redirect of a request that is not GET or HEAD with reason method', async () => {
     const server = await startServer((_req, res) => {
       res.writeHead(302, { location: '/next' });
       res.end();
     });
     await expect(
       safeFetch(`${server.origin}/post`, { method: 'POST', body: '{}' }, { privateHosts: LOCAL }),
-    ).rejects.toMatchObject({ code: 'redirect_rejected', reason: 'body' });
+    ).rejects.toMatchObject({ code: 'redirect_rejected', reason: 'method' });
   });
 
   it('marks a Request object as invalid_url with reason request_object', async () => {
@@ -284,7 +284,7 @@ describe('credential attachment and redirects', () => {
       'request_object',
       'bad_location',
       'downgrade',
-      'body',
+      'method',
     ]);
     for (const list of [SAFE_FETCH_ERROR_CODES, SAFE_FETCH_PHASES, SAFE_FETCH_ERROR_REASONS]) {
       expect(new Set(list).size).toBe(list.length);
