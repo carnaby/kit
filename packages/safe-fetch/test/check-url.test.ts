@@ -16,49 +16,63 @@ const inputs = [
   'https://example.com/',
 ];
 
-/** What safeFetch says about the URL itself: the error of its url phase, or null when it got past the URL checks. */
-async function fetchVerdict(input: string, privateHosts: ReturnType<typeof parsePrivateHosts>) {
+/** Thrown by the hook: the request got past every URL check, and stops here before any connection. */
+class ReachedHook extends Error {}
+
+type Verdict = { reached: true } | { reached: false; error: SafeFetchError };
+
+/**
+ * What safeFetch says about the URL itself: refused by a url-phase error, or past the URL checks (the hook ran).
+ * Anything else is not a verdict and fails the test.
+ */
+async function fetchVerdict(
+  input: string,
+  privateHosts: ReturnType<typeof parsePrivateHosts>,
+): Promise<Verdict> {
   try {
     // The hook stops the request after the URL checks and before any connection, so no input reaches the network.
     await safeFetch(input, undefined, {
       privateHosts,
       dnsResolver: fakeResolver(['127.0.0.1']),
       beforeHop: () => {
-        throw new Error('stop here');
+        throw new ReachedHook();
       },
     });
   } catch (error) {
-    if (error instanceof SafeFetchError && error.phase === 'url') return error;
-    return null;
+    if (error instanceof ReachedHook) return { reached: true };
+    if (error instanceof SafeFetchError && error.phase === 'url') return { reached: false, error };
+    throw new Error(`${input}: neither refused by the URL checks nor reached the hook`);
   }
-  return null;
+  throw new Error(`${input}: the request completed`);
 }
 
 describe('checkUrl', () => {
   it('gives the same answer as safeFetch before any connection', async () => {
     for (const privateHosts of [null, lan]) {
       for (const input of inputs) {
-        const expected = await fetchVerdict(input, privateHosts);
+        const row = `${privateHosts ? 'with list' : 'public'} ${input}`;
+        const verdict = await fetchVerdict(input, privateHosts);
         const result = checkUrl(input, privateHosts);
-        if (expected) {
-          expect(result.ok, input).toBe(false);
-          if (result.ok) continue;
-          expect(result.error.code, input).toBe(expected.code);
-          expect(result.error.reason, input).toBe(expected.reason);
-          expect(result.error.host, input).toBe(expected.host);
-          expect(result.error.hop).toBe(0);
-          expect(result.error.phase).toBe('url');
-        } else {
-          expect(result, input).toEqual({ ok: true });
+        if (result.ok) {
+          expect(verdict, row).toEqual({ reached: true });
+          continue;
         }
+        expect(verdict.reached, row).toBe(false);
+        if (verdict.reached) continue;
+        expect(result.error.code, row).toBe(verdict.error.code);
+        expect(result.error.reason, row).toBe(verdict.error.reason);
+        expect(result.error.host, row).toBe(verdict.error.host);
+        expect(result.error.hop, row).toBe(0);
+        expect(result.error.phase, row).toBe('url');
       }
     }
   });
 
   it('never throws', () => {
-    for (const input of [{} as unknown as string, '']) {
-      const result = checkUrl(input, null);
-      expect(result.ok).toBe(false);
+    const odd: unknown[] = [{}, '', new Request('https://example.com/'), Object.create(null)];
+    for (const input of odd) {
+      const result = checkUrl(input as string, null);
+      expect(result.ok, String(typeof input)).toBe(false);
       if (!result.ok) expect(result.error.code).toBe('invalid_url');
     }
   });

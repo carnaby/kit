@@ -37,6 +37,8 @@ import {
 
 /** Servers on 127.0.0.1 are reached through an address entry. */
 const LOCAL = parsePrivateHosts('127.0.0.1')!;
+/** For a request that may reach a name: its answer is refused inside the lookup, so no real DNS and no connection. */
+const NO_NAME = fakeResolver(['10.0.0.5']);
 
 const MONITOR: HttpSecretBinding = {
   kind: 'http',
@@ -336,6 +338,7 @@ describe('vault credential providers', () => {
     const viaVault = await rejection(
       safeFetch(`${a.origin}/v1/start`, undefined, {
         privateHosts: LOCAL,
+        dnsResolver: NO_NAME,
         credentials: [vaultHttpCredential({ resolver, ref: 'api-token', use })],
       }),
     );
@@ -346,6 +349,7 @@ describe('vault credential providers', () => {
     const viaStatic = await rejection(
       safeFetch(`${a.origin}/v1/start`, undefined, {
         privateHosts: LOCAL,
+        dnsResolver: NO_NAME,
         credentials: [staticHttpCredential({ ref: 'env-key', value: 'echoed-static-value-1', binding })],
       }),
     );
@@ -364,6 +368,7 @@ describe('vault credential providers', () => {
         { headers: { 'X-Api-Key': 'echoed-sdk-key-0001' } },
         {
           privateHosts: LOCAL,
+          dnsResolver: NO_NAME,
           redactValues: ['echoed-sdk-key-0001'],
           beforeHop: vaultBindingGuard({ resolver: sdkResolver, ref: 'llm-api-key', use }),
         },
@@ -495,7 +500,7 @@ describe('vaultSdkCredential', () => {
       privateHosts: LOCAL,
       beforeHop: sdk.beforeHop,
       redactValues: sdk.redactValues,
-      dnsResolver: fakeResolver(['10.0.0.5']),
+      dnsResolver: NO_NAME,
     });
     // The SDK attaches the key itself, here as a header.
     const init = { headers: { 'X-Api-Key': sdk.value } };

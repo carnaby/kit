@@ -37,6 +37,8 @@ import { aadFor, hopAt, LABEL, memoryStore, newKeyring, sealRow, type TestUse } 
 
 /** The fake servers listen on 127.0.0.1, which an address entry opens. */
 const LOCAL = parsePrivateHosts('127.0.0.1')!;
+/** For a request that may reach a name: its answer is refused inside the lookup, so no real DNS and no connection. */
+const NO_NAME = fakeResolver(['10.0.0.5']);
 const USE: TestUse = { client: 'scenario' };
 const PLACEMENTS = [
   ['bearer', null],
@@ -164,7 +166,8 @@ describe('anti-goals', () => {
         }
       });
       const { credential } = vaultWith(canary.value, httpBinding(api.origin, placement, paramName));
-      const options = { privateHosts: LOCAL, credentials: [credential] };
+      // `/v1/other-host` redirects to a name.
+      const options = { privateHosts: LOCAL, dnsResolver: NO_NAME, credentials: [credential] };
 
       // Control: a redirect inside the binding carries the secret on both hops.
       expect((await safeFetch(`${api.origin}/v1/same`, undefined, options)).status).toBe(200);
@@ -517,6 +520,7 @@ describe('anti-goals', () => {
             const error = await failure(
               safeFetch(`${echoing.origin}${path}`, undefined, {
                 privateHosts: LOCAL,
+                dnsResolver: NO_NAME,
                 credentials: [provider],
               }),
             );
@@ -597,6 +601,7 @@ describe('anti-goals', () => {
     const viaVault = await failure(
       safeFetch(guess, undefined, {
         privateHosts: null,
+        dnsResolver: NO_NAME,
         credentials: [vaultHttpCredential({ resolver, ref: 'alice-api', use: USE })],
       }),
     );
@@ -606,6 +611,7 @@ describe('anti-goals', () => {
     const viaStatic = await failure(
       safeFetch(guess, undefined, {
         privateHosts: null,
+        dnsResolver: NO_NAME,
         credentials: [
           staticHttpCredential({
             ref: 'alice-env',
@@ -642,7 +648,7 @@ describe('anti-goals', () => {
     const error = await failure(
       safeFetch(guess, undefined, {
         privateHosts: null,
-        dnsResolver: fakeResolver(['10.0.0.5']),
+        dnsResolver: NO_NAME,
         redactValues: [key],
         beforeHop: vaultBindingGuard({ resolver, ref: 'llm-api-key', use: USE }),
       }),
@@ -688,7 +694,7 @@ describe('anti-goals', () => {
     const error = await failure(
       safeFetch(`${api.origin}/v1/x`, undefined, {
         privateHosts: LOCAL,
-        dnsResolver: fakeResolver(['203.0.113.10']),
+        dnsResolver: NO_NAME,
         credentials: [vaultHttpCredential({ resolver, ref: 'alice-api', use: USE })],
       }),
     );

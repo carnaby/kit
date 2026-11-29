@@ -1,6 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { Keyring, rekeyRows, type SecretBinding, type SecretRow } from '../src/index.ts';
+import {
+  Keyring,
+  REKEY_UNREADABLE_REASONS,
+  rekeyRows,
+  type SecretBinding,
+  type SecretRow,
+} from '../src/index.ts';
 import { aadFor, KEY_ID_LABEL, sealRow } from './helpers.ts';
 
 const HTTP: SecretBinding = {
@@ -67,7 +73,10 @@ describe('rekeyRows', () => {
   it('counts a row whose AAD cannot be built as bad_row and goes on', () => {
     const first = sealRow(oldRing, { ref: 'first', binding: HTTP, value: 'secret-value-4' });
     const last = sealRow(oldRing, { ref: 'last', binding: HTTP, value: 'secret-value-5' });
-    const broken = { ...sealRow(oldRing, { ref: 'x', binding: HTTP, value: 'secret-value-6' }), ref: 'ab' };
+    const broken = {
+      ...sealRow(oldRing, { ref: 'x', binding: HTTP, value: 'secret-value-6' }),
+      ref: 'a\u0001b',
+    };
 
     const result = rekeyRows([first, broken, last], newRing, aadFor);
     expect(result.updated.map((u) => [u.id, u.fromKeyId])).toEqual([
@@ -106,5 +115,10 @@ describe('rekeyRows', () => {
       throw new Error('must not be called');
     };
     expect(rekeyRows([row], newRing, failing)).toEqual({ updated: [], unreadable: [] });
+  });
+
+  it('exports the exact list of unreadable reasons, without duplicates', () => {
+    expect(REKEY_UNREADABLE_REASONS).toEqual(['unknown_key', 'not_openable', 'bad_row']);
+    expect(new Set(REKEY_UNREADABLE_REASONS).size).toBe(REKEY_UNREADABLE_REASONS.length);
   });
 });

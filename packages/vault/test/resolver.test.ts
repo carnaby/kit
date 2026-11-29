@@ -207,12 +207,6 @@ describe('SecretResolver', () => {
     expect(await disabled.getVersion('monitor-token')).toBeNull();
     expect(isSecretError(new SecretNotFoundError('x'))).toBe(true);
     expect(isSecretError(new Error('x'))).toBe(false);
-    expect(SECRET_ERROR_CODES).toEqual(
-      [...SECRET_ERROR_CODES].filter((code, i, all) => all.indexOf(code) === i),
-    );
-    for (const code of SECRET_ERROR_CODES) {
-      expect(isSecretError(Object.assign(new Error('x'), { code }))).toBe(true);
-    }
   });
 
   it('reports a row whose AAD cannot be built as unreadable', async () => {
@@ -550,11 +544,9 @@ describe('secret errors', () => {
     expect(isSecretError(Object.assign(new Error('x'), { code: 'SOMETHING_ELSE' }))).toBe(false);
     expect(isSecretError(new SecretsKeyConfigError('APP_SECRETS_KEY must be 32 bytes.'))).toBe(false);
     expect(isSecretError(new Error('x'))).toBe(false);
-    expect(SECRET_ERROR_CODES).toEqual(
-      [...SECRET_ERROR_CODES].filter((code, i, all) => all.indexOf(code) === i),
-    );
+    expect(new Set(SECRET_ERROR_CODES).size).toBe(SECRET_ERROR_CODES.length);
     for (const code of SECRET_ERROR_CODES) {
-      expect(isSecretError(Object.assign(new Error('x'), { code }))).toBe(true);
+      expect(isSecretError(Object.assign(new Error('x'), { code })), code).toBe(true);
     }
     expect(isSecretError(null)).toBe(false);
     expect(isSecretError('SECRET_NOT_FOUND')).toBe(false);
