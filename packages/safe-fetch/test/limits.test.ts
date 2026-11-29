@@ -95,6 +95,58 @@ async function slowBodyServer(): Promise<{ server: TestServer; sent: () => Promi
   };
 }
 
+/**
+ * Error bodies above 64 kB with the token echoed across the cut, and the checks that it is redacted there: echoes
+ * before the cut shrink the text when redacted, which must not pull the straddling one into the result.
+ */
+async function expectStraddlingEchoRedacted(limits: 'strict' | 'streaming'): Promise<void> {
+  const token = 'straddle-secret-token-0123456789';
+  const at = 64 * 1024 - 6;
+  const echoes = `${token} `.repeat(500);
+  const bodies: Record<string, string> = {
+    '/plain': `${'a'.repeat(at)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
+    '/shifted': `${echoes}${'a'.repeat(at - echoes.length)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
+    '/encoded': `${'a'.repeat(at)}${encodeURIComponent(encodeURIComponent(token))}${'b'.repeat(6 * 1024)}`,
+  };
+  // An echo cut off at the end of what is read (64 kB plus 16 bytes per byte of the value), after echoes that
+  // shrink when redacted: it must not move into the first 64 kB of the result.
+  const readEnd = 64 * 1024 + 16 * token.length - 6;
+  bodies['/read-end'] = `${echoes}${'a'.repeat(readEnd - echoes.length)}${token}${'b'.repeat(8 * 1024)}`;
+  const server = await startServer((req, res) => {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end(bodies[req.url ?? ''] ?? '');
+  });
+  const guarded = createSafeFetch({
+    privateHosts: LOCAL,
+    limits,
+    credentials: [boundCredential(server.origin, token)],
+  });
+  for (const path of Object.keys(bodies)) {
+    const res = await guarded(`${server.origin}${path}`);
+    expect(res.status, path).toBe(500);
+    const text = await res.text();
+    expect(Buffer.byteLength(text), path).toBeLessThanOrEqual(64 * 1024);
+    for (let n = 4; n < token.length; n += 1) {
+      expect(text.endsWith(token.slice(0, n)), `${path} ${n}`).toBe(false);
+    }
+    expect(text, path).not.toContain(token.slice(0, -1));
+    expect(text.startsWith(['/shifted', '/read-end'].includes(path) ? `${R} ` : 'aaa'), path).toBe(true);
+  }
+}
+
+/**
+ * A server whose every answer is a 500 with its headers sent at once and a body that trickles one byte every 20 ms
+ * until the connection closes; `x-kept` is a header that must survive.
+ */
+async function tricklingErrorServer(): Promise<TestServer> {
+  return startServer((_req, res) => {
+    res.writeHead(500, { 'content-type': 'text/plain', 'x-kept': 'yes' });
+    res.flushHeaders();
+    const timer = setInterval(() => res.write('.'), 20);
+    res.on('close', () => clearInterval(timer));
+  });
+}
+
 describe('limits, errors and echo redaction', () => {
   it('caps strict responses at 5 MB even when the caller asks for more', async () => {
     const server = await startServer((_req, res) => {
@@ -471,21 +523,19 @@ describe('limits, errors and echo redaction', () => {
     const timeout = vi
       .spyOn(AbortSignal, 'timeout')
       .mockImplementation((ms) => realTimeout(ms === 10_000 ? 200 : ms));
-    const server = await startServer((_req, res) => {
-      res.writeHead(500, { 'content-type': 'text/plain' });
-      const timer = setInterval(() => res.write('.'), 20);
-      res.on('close', () => clearInterval(timer));
-    });
+    const server = await tricklingErrorServer();
     const options = { privateHosts: LOCAL, limits: 'streaming' } as const;
-    const bounded = await failure(safeFetch(`${server.origin}/slow`, undefined, options));
-    expect(bounded).toMatchObject({ code: 'timeout', hop: 0, phase: 'response' });
-    expect(bounded.cause).toBeUndefined();
+    // The response keeps its status; the body that did not arrive in time is dropped whole.
+    const bounded = await safeFetch(`${server.origin}/slow`, undefined, options);
+    expect(bounded.status).toBe(500);
+    expect(await bounded.text()).toBe('');
     expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([10_000]);
 
     // A timeout the caller set is the only one.
     timeout.mockClear();
-    const own = await failure(safeFetch(`${server.origin}/slow`, undefined, { ...options, timeoutMs: 300 }));
-    expect(own).toMatchObject({ code: 'timeout', hop: 0, phase: 'response' });
+    const own = await safeFetch(`${server.origin}/slow`, undefined, { ...options, timeoutMs: 300 });
+    expect(own.status).toBe(500);
+    expect(await own.text()).toBe('');
     expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([300]);
   });
 
@@ -714,37 +764,7 @@ describe('limits, errors and echo redaction', () => {
   });
 
   it('redacts an echo that straddles the 64 kB cut of a streamed error body', async () => {
-    const token = 'straddle-secret-token-0123456789';
-    const at = 64 * 1024 - 6;
-    // Echoes before the cut shrink the text when redacted, which must not pull the straddling one into the result.
-    const echoes = `${token} `.repeat(500);
-    const bodies: Record<string, string> = {
-      '/plain': `${'a'.repeat(at)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
-      '/shifted': `${echoes}${'a'.repeat(at - echoes.length)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
-      '/encoded': `${'a'.repeat(at)}${encodeURIComponent(encodeURIComponent(token))}${'b'.repeat(6 * 1024)}`,
-    };
-    // An echo cut off at the end of what is read (64 kB plus 16 bytes per byte of the value), after echoes that
-    // shrink when redacted: it must not move into the first 64 kB of the result.
-    const readEnd = 64 * 1024 + 16 * token.length - 6;
-    bodies['/read-end'] = `${echoes}${'a'.repeat(readEnd - echoes.length)}${token}${'b'.repeat(8 * 1024)}`;
-    const server = await startServer((req, res) => {
-      res.writeHead(500, { 'content-type': 'text/plain' });
-      res.end(bodies[req.url ?? ''] ?? '');
-    });
-    const streaming = createSafeFetch({
-      privateHosts: LOCAL,
-      limits: 'streaming',
-      credentials: [boundCredential(server.origin, token)],
-    });
-    for (const path of Object.keys(bodies)) {
-      const text = await (await streaming(`${server.origin}${path}`)).text();
-      expect(Buffer.byteLength(text), path).toBeLessThanOrEqual(64 * 1024);
-      for (let n = 4; n < token.length; n += 1) {
-        expect(text.endsWith(token.slice(0, n)), `${path} ${n}`).toBe(false);
-      }
-      expect(text, path).not.toContain(token.slice(0, -1));
-      expect(text.startsWith(['/shifted', '/read-end'].includes(path) ? `${R} ` : 'aaa'), path).toBe(true);
-    }
+    await expectStraddlingEchoRedacted('streaming');
   });
 
   it('streams a 2xx body above 5 MB in streaming mode and truncates a large error body to 64 kB', async () => {
@@ -760,6 +780,103 @@ describe('limits, errors and echo redaction', () => {
     const streaming = createSafeFetch({ privateHosts: LOCAL, limits: 'streaming', maxBytes: 1024 });
     expect((await (await streaming(`${server.origin}/big`)).arrayBuffer()).byteLength).toBe(6 * 1024 * 1024);
     expect((await (await streaming(`${server.origin}/err`)).text()).length).toBe(64 * 1024);
+  });
+});
+
+describe('error bodies', () => {
+  it('keeps the status of a large strict error body and cuts it to 64 kB', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain', 'content-length': String(6 * 1024 * 1024) });
+      res.end(Buffer.alloc(6 * 1024 * 1024, 97));
+    });
+    const res = await safeFetch(`${server.origin}/big`, undefined, { privateHosts: LOCAL });
+    expect(res.status).toBe(500);
+    expect((await res.arrayBuffer()).byteLength).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it('keeps the status of a strict error body that is slower than the request limit', async () => {
+    const server = await tricklingErrorServer();
+    const res = await safeFetch(`${server.origin}/slow`, undefined, { privateHosts: LOCAL, timeoutMs: 200 });
+    expect(res.status).toBe(500);
+    expect(res.headers.get('x-kept')).toBe('yes');
+    expect(await res.text()).toBe('');
+  });
+
+  it('does the same for a caller AbortSignal.timeout', async () => {
+    const server = await tricklingErrorServer();
+    const res = await safeFetch(
+      `${server.origin}/slow`,
+      { signal: AbortSignal.timeout(200) },
+      { privateHosts: LOCAL },
+    );
+    expect(res.status).toBe(500);
+    expect(res.headers.get('x-kept')).toBe('yes');
+    expect(await res.text()).toBe('');
+  });
+
+  it('keeps a lower maxBytes for an error body', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(Buffer.alloc(10 * 1024, 97));
+    });
+    const res = await safeFetch(`${server.origin}/err`, undefined, { privateHosts: LOCAL, maxBytes: 1024 });
+    expect(res.status).toBe(500);
+    const length = (await res.arrayBuffer()).byteLength;
+    expect(length).toBeGreaterThan(0);
+    expect(length).toBeLessThanOrEqual(1024);
+  });
+
+  it('still reports a caller abort while an error body is read', async () => {
+    for (const limits of ['strict', 'streaming'] as const) {
+      const controller = new AbortController();
+      const server = await startServer((_req, res) => {
+        res.writeHead(500, { 'content-type': 'text/plain' });
+        res.write('first chunk ', () => setTimeout(() => controller.abort(), 50));
+      });
+      const error = await failure(
+        safeFetch(`${server.origin}/slow`, { signal: controller.signal }, { privateHosts: LOCAL, limits }),
+      );
+      expect(error, limits).toBeInstanceOf(SafeFetchError);
+      expect(error, limits).toMatchObject({ code: 'aborted', hop: 0, phase: 'response' });
+    }
+  });
+
+  it('returns an empty error body when the connection drops while reading it', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain', 'x-kept': 'yes' });
+      res.write('part of the body ', () => res.socket?.destroy());
+    });
+    for (const limits of ['strict', 'streaming'] as const) {
+      const res = await safeFetch(`${server.origin}/cut`, undefined, { privateHosts: LOCAL, limits });
+      expect(res.status, limits).toBe(500);
+      expect(res.headers.get('x-kept'), limits).toBe('yes');
+      expect(await res.text(), limits).toBe('');
+    }
+  });
+
+  it('redacts an echo at the cut of a strict error body', async () => {
+    await expectStraddlingEchoRedacted('strict');
+  });
+
+  it('treats a 3xx without Location as an error body', async () => {
+    const token = 'multiple-choices-token-42';
+    const server = await startServer((_req, res) => {
+      res.writeHead(300, { 'content-type': 'text/plain' });
+      res.end(`${token} ${'a'.repeat(70 * 1024)}`);
+    });
+    const credentials = [boundCredential(server.origin, token)];
+    for (const limits of ['strict', 'streaming'] as const) {
+      const res = await safeFetch(`${server.origin}/choices`, undefined, {
+        privateHosts: LOCAL,
+        credentials,
+        limits,
+      });
+      expect(res.status, limits).toBe(300);
+      const text = await res.text();
+      expect(Buffer.byteLength(text), limits).toBeLessThanOrEqual(64 * 1024);
+      expect(text.startsWith(`${R} aaa`), limits).toBe(true);
+      expect(text, limits).not.toContain(token);
+    }
   });
 });
 

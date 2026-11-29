@@ -1,7 +1,9 @@
 /**
  * The limits of a request and the response the caller gets: always a new global `Response` without `url`, with
- * echoed values redacted from its headers and status text, and a body read and redacted (`strict`, and error bodies
- * in `streaming`) or streamed as it is (2xx in `streaming`). Every read error leaves as a `SafeFetchError`.
+ * echoed values redacted from its headers and status text, and a body read and redacted (2xx in `strict`), streamed
+ * as it is (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in both modes). Every read
+ * error leaves as a `SafeFetchError`, except a timeout or a lost connection while an error body is read: that
+ * response keeps its status and headers with an empty body.
  */
 import type { fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError, type StopReason } from './errors.ts';
@@ -12,7 +14,7 @@ type UndiciResponse = Awaited<ReturnType<typeof undiciFetch>>;
 export const STRICT_MAX_BYTES = 5 * 1024 * 1024;
 export const STRICT_TIMEOUT_MS = 10_000;
 export const MAX_REDIRECTS = 3;
-/** An error body in `streaming` is read up to this size and redacted. */
+/** An error body (status outside 200-299) is cut to this size and redacted; in `strict` a lower `maxBytes` wins. */
 const ERROR_BODY_MAX_BYTES = 64 * 1024;
 /** The longest delay a Node timer accepts; a larger one fires after 1 ms. */
 export const MAX_TIMER_MS = 2_147_483_647;
@@ -234,29 +236,40 @@ export async function finalizeResponse(
       await body?.cancel().catch(() => undefined);
       return new Response(null, init);
     }
-    if (!context.strict && response.ok) {
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!response.ok) {
+      // Cut, never refused: no `content-length` check, and a lower `maxBytes` of the caller still holds.
+      const limit = context.strict ? Math.min(context.maxBytes, ERROR_BODY_MAX_BYTES) : ERROR_BODY_MAX_BYTES;
+      let truncated: Buffer | string;
+      try {
+        truncated = await truncatedErrorBody(body, limit, context.values, redactor, {
+          hop: context.hop,
+          contentType,
+          deadline:
+            context.errorBodyTimeoutMs === undefined
+              ? undefined
+              : AbortSignal.timeout(context.errorBodyTimeoutMs),
+        });
+      } catch (error) {
+        // A body that ran out of time (ours, the error body's or the caller's `AbortSignal.timeout`) or lost its
+        // connection is dropped whole, nothing read before the failure goes out, so the status still reaches the
+        // caller. The caller's own abort stays `aborted`.
+        const failed = fail(error);
+        if (failed.code === 'timeout' || failed.code === 'connection_lost') return new Response(null, init);
+        throw failed;
+      }
+      return new Response(truncated, init);
+    }
+    if (!context.strict) {
       // A 2xx body in streaming mode goes out as it is: no cap, no redaction.
       return new Response(body && guardedStream(body, fail), init);
     }
-    const limit = context.strict ? context.maxBytes : ERROR_BODY_MAX_BYTES;
-    if (context.strict && Number(response.headers.get('content-length') ?? '0') > limit) {
+    if (Number(response.headers.get('content-length') ?? '0') > context.maxBytes) {
       await body?.cancel().catch(() => undefined);
       throw tooLarge(context.hop);
     }
-    const contentType = response.headers.get('content-type') ?? '';
-    if (context.strict) {
-      const { bytes } = await readCapped(body, limit, true, context.hop);
-      return new Response(redactedBody(bytes, redactor, contentType), init);
-    }
-    const truncated = await truncatedErrorBody(body, limit, context.values, redactor, {
-      hop: context.hop,
-      contentType,
-      deadline:
-        context.errorBodyTimeoutMs === undefined
-          ? undefined
-          : AbortSignal.timeout(context.errorBodyTimeoutMs),
-    });
-    return new Response(truncated, init);
+    const { bytes } = await readCapped(body, context.maxBytes, true, context.hop);
+    return new Response(redactedBody(bytes, redactor, contentType), init);
   } catch (error) {
     throw fail(error);
   }
