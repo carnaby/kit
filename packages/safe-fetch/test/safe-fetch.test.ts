@@ -14,6 +14,7 @@ import {
   type SecretPlacement,
   safeFetch,
 } from '../src/index.ts';
+import { withoutEchoedHost } from '../src/safe-fetch.ts';
 import { fakeResolver, startServer as start, type TestServer } from './helpers.ts';
 
 /** Servers on 127.0.0.1 are reached through an address entry: mode `lan` for `http://127.0.0.1:<port>`. */
@@ -1034,7 +1035,7 @@ describe('hop context and redactValues', () => {
     expect(guardContexts.size).toBe(2);
   });
 
-  it('redacts redactValues from the response, error hosts and hook redactors', async () => {
+  it('redacts redactValues from the response, error hosts and redirect-hop redactors, never on hop 0', async () => {
     const own = 'caller-own-key-1';
     const server = await startServer((_req, res) => {
       res.writeHead(200, `status ${own}`, { 'content-type': 'text/plain', 'x-echo': `key=${own}` });
@@ -1051,20 +1052,119 @@ describe('hop context and redactValues', () => {
     expect(await res.text()).toBe('body [REDACTED]');
     expect(res.headers.get('x-echo')).toBe('key=[REDACTED]');
     expect(res.statusText).toBe('status [REDACTED]');
-    expect(hookText).toBe('x [REDACTED]');
+    // Hop 0's URL is the caller's own: redacting it would confirm a guess of a value not sent yet.
+    expect(hookText).toBe(`x ${own}`);
 
     const redirecting = await startServer((_req, res) => {
       res.writeHead(302, { location: `http://${own}.test:8080/` });
       res.end();
     });
+    const seen: Array<[number, string]> = [];
     const error = await failure(
       safeFetch(`${redirecting.origin}/`, undefined, {
         privateHosts: LOCAL,
         redactValues: [own],
         dnsResolver: fakeResolver(['127.0.0.2']),
+        beforeHop: async (url, hop) => {
+          seen.push([hop.index, hop.redact(`${url.hostname} ${own}`)]);
+        },
       }),
     );
     expect(error).toMatchObject({ code: 'blocked_address', hop: 1, host: '[REDACTED].test' });
+    expect(seen).toEqual([
+      [0, `127.0.0.1 ${own}`],
+      [1, '[REDACTED].test [REDACTED]'],
+    ]);
+  });
+
+  it('never redacts on hop 0, for the guard and the providers alike', async () => {
+    const own = 'sdk-key-value-1';
+    const server = await startServer((_req, res) => res.end('ok'));
+    const seen: string[] = [];
+    const res = await safeFetch(`${server.origin}/`, undefined, {
+      privateHosts: LOCAL,
+      redactValues: [own],
+      beforeHop: async (_url, hop) => {
+        seen.push(hop.redact(`x ${own}`));
+      },
+      credentials: [
+        async (_url, hop) => {
+          seen.push(hop.redact(`x ${own}`));
+          return { placement: 'bearer', paramName: null, value: 'provider-value-2' };
+        },
+      ],
+    });
+    expect(res.status).toBe(200);
+    expect(seen).toEqual([`x ${own}`, `x ${own}`]);
+  });
+
+  it('refuses a sparse redactValues before anything is sent', async () => {
+    const server = await startServer((_req, res) => res.end('ok'));
+    // biome-ignore lint/suspicious/noSparseArray: the hole is what is tested
+    for (const bad of [[, 'key-value-xyz'], new Array(1), ['key-value-xyz', undefined]]) {
+      const error = await failure(
+        safeFetch(`${server.origin}/`, undefined, {
+          privateHosts: LOCAL,
+          redactValues: bad as unknown as string[],
+          beforeHop: async (_url, hop) => {
+            hop.redact('x');
+          },
+        }),
+      );
+      expect(error).toBeInstanceOf(SafeFetchError);
+      expect(error).toMatchObject({ code: 'failed', hop: 0, phase: 'url' });
+      expect(error.message).not.toContain('key-value-xyz');
+    }
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('refuses a provider value that is not a string as a SafeFetchError, before it is sent', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(302, { location: '/next' });
+        return res.end();
+      }
+      res.end('ok');
+    });
+    for (const credential of [
+      { placement: 'bearer', paramName: null, value: 12345678901 },
+      { placement: 'bearer', paramName: null },
+      null,
+    ]) {
+      const error = await failure(
+        safeFetch(`${server.origin}/`, undefined, {
+          privateHosts: LOCAL,
+          beforeHop: async (_url, hop) => {
+            hop.redact('x');
+          },
+          credentials: [async () => credential as unknown as AttachableCredential],
+        }),
+      );
+      expect(error).toBeInstanceOf(SafeFetchError);
+      expect(error).toMatchObject({ code: 'failed', hop: 0, phase: 'url' });
+      expect(error.message).not.toContain('12345678901');
+    }
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('keeps every detail but the host when it redacts an echoed host, reason included', () => {
+    const value = 'echo-value-0001';
+    const error = new SafeFetchError('blocked_address', 'Blocked', {
+      hop: 2,
+      phase: 'dns',
+      host: `${value}.test`,
+      reason: 'bad_location',
+    });
+    const rebuilt = withoutEchoedHost(error, [value]);
+    expect(rebuilt).not.toBe(error);
+    expect(rebuilt).toMatchObject({
+      code: 'blocked_address',
+      message: 'Blocked',
+      hop: 2,
+      phase: 'dns',
+      host: '[REDACTED].test',
+      reason: 'bad_location',
+    });
   });
 
   it('refuses a redactValues that is not an array of strings, without echoing it', async () => {

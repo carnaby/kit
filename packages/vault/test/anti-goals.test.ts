@@ -621,6 +621,37 @@ describe('anti-goals', () => {
     expect(denied).toEqual([guess, guess]);
   });
 
+  it('never confirms a guess of the redactValues key on hop 0, through the binding guard', async () => {
+    // An SDK attaches the key itself and the caller names it in redactValues. A hop-0 URL outside the binding that
+    // spells the key is the caller's own text: redacting it would confirm the guess before anything was sent.
+    const keyring = newKeyring();
+    const key = 'sdk-guessed-key-0001';
+    const row = sealRow(keyring, {
+      ref: 'llm-api-key',
+      binding: httpBinding('https://api.example.com', 'bearer', null),
+      value: key,
+    });
+    const denied: string[] = [];
+    const audit: AuditSink<TestUse> = {
+      async useDenied(_row, target) {
+        denied.push(target);
+      },
+    };
+    const resolver = new SecretResolver<TestUse>({ store: memoryStore([row]), keyring, aadFor, audit });
+    const guess = `https://elsewhere.example/${key}`;
+    const error = await failure(
+      safeFetch(guess, undefined, {
+        privateHosts: null,
+        dnsResolver: fakeResolver(['10.0.0.5']),
+        redactValues: [key],
+        beforeHop: vaultBindingGuard({ resolver, ref: 'llm-api-key', use: USE }),
+      }),
+    );
+    expect(error).toBeInstanceOf(SecretBindingError);
+    expect((error as SecretBindingError).target).toBe(guess);
+    expect(denied).toEqual([guess]);
+  });
+
   it("a redirect hop redacts only the values of this request, not another owner's remembered value", async () => {
     // Regression pin: Bob's value is remembered in this process but was not sent in this request, so the redirect
     // target that carries it stays raw in the error and the audit, and the redactor never confirms a guess.

@@ -16,7 +16,8 @@ export interface HopContext {
   readonly index: number;
   /**
    * Replaces in `text` the credential values sent on earlier hops of this request, plus `redactValues`, the way the
-   * response is redacted. The values of this hop's own providers are not known yet.
+   * response is redacted. The values of this hop's own providers are not known yet. On hop 0 it returns `text`
+   * unchanged: that URL is the caller's own, and nothing has been sent yet.
    */
   redact(text: string): string;
 }

@@ -11,7 +11,7 @@
     "format": "biome check --write .",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
-    "build": "pnpm -r build && node scripts/check-browser-safe.mjs"
+    "build": "pnpm -r build && node scripts/check-browser-safe.mjs && node scripts/check-public-types.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

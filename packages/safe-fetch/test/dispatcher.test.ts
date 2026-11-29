@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatcherFor } from '../src/hop.ts';
+import { dispatcherFor } from '../src/dispatcher.ts';
 import { parsePrivateHosts, safeFetch } from '../src/index.ts';
 import type { DnsResolver } from '../src/types.ts';
 import { fakeResolver, startServer } from './helpers.ts';

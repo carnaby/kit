@@ -1,7 +1,8 @@
 import { isIP } from 'node:net';
 import { describe, expect, it } from 'vitest';
+import { guardedLookup } from '../src/dispatcher.ts';
 import { SafeFetchError } from '../src/errors.ts';
-import { checkHop, guardedLookup, type HopMode, redirectTarget } from '../src/hop.ts';
+import { checkHop, type HopMode, redirectTarget } from '../src/hop.ts';
 import { type PrivateHosts, parsePrivateHosts } from '../src/index.ts';
 import type { DnsResolver } from '../src/types.ts';
 

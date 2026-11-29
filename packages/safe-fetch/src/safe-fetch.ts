@@ -4,8 +4,9 @@
  * one goes through the same checks. Errors leave without a cause, a URL or a value.
  */
 import { FormData as UndiciFormData, fetch as undiciFetch } from 'undici';
+import { dispatcherFor } from './dispatcher.ts';
 import { rewriteError, SafeFetchError } from './errors.ts';
-import { checkHop, dispatcherFor, type Hop, redirectTarget } from './hop.ts';
+import { checkHop, type Hop, redirectTarget } from './hop.ts';
 import type { PrivateHosts } from './private-hosts.ts';
 import { echoRedactor } from './redact.ts';
 import {
@@ -51,9 +52,9 @@ export interface SafeFetchOptions {
    */
   maxBytes?: number;
   /**
-   * Values the caller holds itself (an API key set in a header, say) that are redacted like the credentials sent by
-   * providers: from the response, from the host of a redirect hop's error and in `HopContext.redact`. Empty entries
-   * are ignored.
+   * Values the caller holds itself (a key an SDK attaches, say) that are redacted like the credentials sent by
+   * providers: from the response, from the host of a redirect hop's error and in `HopContext.redact` of a redirect
+   * hop (hop 0 is never redacted). It only redacts: it never restricts where a value goes. Empty entries are ignored.
    */
   redactValues?: readonly string[];
   /** For the whole request, body included. `strict`: at most 10 s (the default); a higher value is capped. */
@@ -183,7 +184,7 @@ function requestBody(body: RequestInit['body']): UndiciRequestInit['body'] {
  * A redirect hop's host comes from the server's `Location`, which can echo a value sent on an earlier hop: such a
  * host is redacted from the error. The first hop's host is the caller's own.
  */
-function withoutEchoedHost(error: SafeFetchError, sent: readonly string[]): SafeFetchError {
+export function withoutEchoedHost(error: SafeFetchError, sent: readonly string[]): SafeFetchError {
   if (error.hop === 0 || error.host === undefined) return error;
   const redactor = echoRedactor(sent);
   if (!redactor.contains(error.host)) return error;
@@ -191,7 +192,46 @@ function withoutEchoedHost(error: SafeFetchError, sent: readonly string[]): Safe
     hop: error.hop,
     phase: error.phase,
     host: redactor.text(error.host),
+    ...(error.reason === undefined ? {} : { reason: error.reason }),
   });
+}
+
+/**
+ * `redactValues` as a list of strings. Indexed, so a hole of a sparse array is refused too; nothing of the value
+ * goes into the error.
+ */
+function redactValuesOf(raw: unknown): string[] {
+  const extra: unknown = raw ?? [];
+  const bad = (): SafeFetchError =>
+    new SafeFetchError('failed', 'redactValues must be an array of strings', { hop: 0, phase: 'url' });
+  if (!Array.isArray(extra)) throw bad();
+  const values: string[] = [];
+  for (let i = 0; i < extra.length; i += 1) {
+    const value: unknown = extra[i];
+    if (!Object.hasOwn(extra, i) || typeof value !== 'string') throw bad();
+    values.push(value);
+  }
+  return values;
+}
+
+/** A provider's credential, refused when its value is not a string (a JS caller), before anything is sent. */
+function checkedCredential(credential: unknown, hop: number): AttachableCredential {
+  const value = (credential as { value?: unknown } | null | undefined)?.value;
+  if (typeof value !== 'string') {
+    throw new SafeFetchError('failed', 'A credential has no string value', { hop, phase: 'url' });
+  }
+  return credential as AttachableCredential;
+}
+
+/**
+ * The contexts of one hop's hooks, over the values sent on earlier hops (and `redactValues`). Hop 0 redacts nothing:
+ * its URL is the caller's own, and redacting a value there would confirm a guess of one not sent yet. Every hook
+ * gets its own object.
+ */
+function hopContextFor(index: number, sent: readonly string[]): () => HopContext {
+  if (index === 0) return () => ({ index, redact: (text) => text });
+  const redactor = echoRedactor(sent);
+  return () => ({ index, redact: (text) => redactor.text(text) });
 }
 
 const hostOf = (url: URL): string => url.hostname.replace(/^\[|\]$/g, '');
@@ -212,14 +252,7 @@ export async function safeFetch(
   const sent: string[] = [];
   // Everything, option parsing included, runs inside the try: a bad option or header never escapes unrewritten.
   try {
-    const extra: unknown = options.redactValues ?? [];
-    if (!Array.isArray(extra) || extra.some((v) => typeof v !== 'string')) {
-      throw new SafeFetchError('failed', 'redactValues must be an array of strings', {
-        hop: 0,
-        phase: 'url',
-      });
-    }
-    sent.push(...(extra as string[]));
+    sent.push(...redactValuesOf(options.redactValues));
     const request = init ?? {};
     // Fails closed: anything but exactly 'streaming' keeps the strict caps.
     const strict = options.limits !== 'streaming';
@@ -243,18 +276,18 @@ export async function safeFetch(
       const current: Hop = hop;
       // Each hook gets its own copy: the checked URL is never handed out, so no hook can change where the hop goes.
       const checked = current.url.href;
-      // The values known when this hop's hooks run; every hook gets its own context.
-      const hopContext = (): HopContext => {
-        const redactor = echoRedactor(sent);
-        return { index: current.index, redact: (text) => redactor.text(text) };
-      };
+      // Built here, outside the caller's code, so a failure in it is ours and gets rewritten.
+      const hopContext = hopContextFor(current.index, sent);
       if (options.beforeHop) {
         const guard = options.beforeHop;
-        await fromCaller(() => guard(new URL(checked), hopContext()));
+        const context = hopContext();
+        await fromCaller(() => guard(new URL(checked), context));
       }
       const credentials: AttachableCredential[] = [];
       for (const provider of options.credentials ?? []) {
-        credentials.push(await fromCaller(() => provider(new URL(checked), hopContext())));
+        const context = hopContext();
+        const credential = await fromCaller(() => provider(new URL(checked), context));
+        credentials.push(checkedCredential(credential, current.index));
       }
       sent.push(...credentials.map((c) => c.value));
       const { target, headers } = attach(current.url, baseHeaders, credentials, current.index);
