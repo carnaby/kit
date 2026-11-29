@@ -72,6 +72,9 @@ export class SafeFetchError extends Error {
 }
 
 export const BLOCKED_ADDRESS_MESSAGE = 'Address is in a private or local network';
+export const PLAIN_HTTP_MESSAGE = 'Plain http:// is allowed only for listed private hosts';
+export const PORT_MESSAGE =
+  'Only the default HTTPS port is allowed, other ports only for hosts listed with them';
 
 /** Codes that mean no connection was opened, so nothing reached the server. */
 const CONNECT_PHASE_CODES = new Set([
@@ -113,24 +116,46 @@ function collectErrorCodes(error: unknown, depth = 0): string[] {
   ];
 }
 
+/** The lookup error that refused an answer (code `EBLOCKED`), found in an error's `cause` chain or aggregated errors. */
+function findBlocked(error: unknown, depth = 0): { onlyPublic?: unknown } | undefined {
+  if (depth > 4 || typeof error !== 'object' || error === null) return undefined;
+  const record = error as { code?: unknown; cause?: unknown; errors?: unknown; onlyPublic?: unknown };
+  if (record.code === 'EBLOCKED') return record;
+  const nested = Array.isArray(record.errors) ? record.errors : [];
+  for (const next of [record.cause, ...nested]) {
+    const found = findBlocked(next, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
  * The error of a failed request as a `SafeFetchError` that says only what kind of failure it was: client errors can
  * describe the request (its URL, a query secret, a header value), so none of their text, and no `cause`, is kept.
  * `hop` is the hop the failure happened on and `host` its host name (kept only for `blocked_address`). `stopped`
  * says the request's signal had fired, so the failure is that abort or timeout, whatever the client threw (the
- * caller's abort reason is never kept either). A `SafeFetchError` is returned as it is.
+ * caller's abort reason is never kept either). `url` is the URL of the hop: when the lookup refused an answer of
+ * public addresses only (`onlyPublic`), the scheme or port of that URL is what kept them out, so the error is
+ * `plain_http_not_allowed` or `port_not_allowed` instead of `blocked_address`. A `SafeFetchError` is returned as
+ * it is.
  */
 export function rewriteError(
   error: unknown,
   hop: number,
   host: string,
   stopped?: { reason: StopReason; phase: SafeFetchPhase },
+  url?: URL,
 ): SafeFetchError {
   if (error instanceof SafeFetchError) return error;
   if (stopped)
     return new SafeFetchError(stopped.reason, STOP_MESSAGES[stopped.reason], { hop, phase: stopped.phase });
   const codes = collectErrorCodes(error);
   if (codes.includes('EBLOCKED')) {
+    if (url && findBlocked(error)?.onlyPublic === true) {
+      return url.protocol === 'http:'
+        ? new SafeFetchError('plain_http_not_allowed', PLAIN_HTTP_MESSAGE, { hop, phase: 'dns', host })
+        : new SafeFetchError('port_not_allowed', PORT_MESSAGE, { hop, phase: 'dns', host });
+    }
     return new SafeFetchError('blocked_address', BLOCKED_ADDRESS_MESSAGE, { hop, phase: 'dns', host });
   }
   if (codes.length > 0 && codes.every((code) => CONNECT_PHASE_CODES.has(code))) {

@@ -288,6 +288,7 @@ export async function safeFetch(
         hop?.index ?? 0,
         hop ? hostOf(hop.url) : '',
         reason && { reason, phase: 'connect' },
+        hop?.url,
       ),
       sent,
     );

@@ -955,3 +955,45 @@ describe('rewriteError', () => {
     expect(rewriteError(own, 3, 'b.example')).toBe(own);
   });
 });
+
+describe('codes in lan mode', () => {
+  const listed = parsePrivateHosts('box.test:3000')!;
+  const refused = (url: string, ips: string[], privateHosts = listed) =>
+    safeFetch(url, undefined, { privateHosts, dnsResolver: fakeResolver(ips) });
+  const PUBLIC = ['93.184.216.34'];
+
+  it('names plain http as what kept a public address out', async () => {
+    await expect(refused('http://example.com/', PUBLIC)).rejects.toMatchObject({
+      code: 'plain_http_not_allowed',
+      phase: 'dns',
+      host: 'example.com',
+    });
+    await expect(refused('http://example.com:8080/', PUBLIC)).rejects.toMatchObject({
+      code: 'plain_http_not_allowed',
+    });
+    await expect(refused('http://nas.lan/', PUBLIC, parsePrivateHosts('nas.lan')!)).rejects.toMatchObject({
+      code: 'plain_http_not_allowed',
+    });
+  });
+
+  it('names the port as what kept a public address out', async () => {
+    await expect(refused('https://example.com:8443/', PUBLIC)).rejects.toMatchObject({
+      code: 'port_not_allowed',
+      phase: 'dns',
+      host: 'example.com',
+    });
+  });
+
+  it('keeps blocked_address when a private address is involved', async () => {
+    await expect(refused('http://example.com/', ['10.0.0.5'])).rejects.toMatchObject({
+      code: 'blocked_address',
+    });
+    await expect(refused('http://example.com/', [...PUBLIC, '10.0.0.5'])).rejects.toMatchObject({
+      code: 'blocked_address',
+    });
+    await expect(refused('https://example.com/', ['10.0.0.5'])).rejects.toMatchObject({
+      code: 'blocked_address',
+      phase: 'dns',
+    });
+  });
+});

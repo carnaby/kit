@@ -8,6 +8,8 @@ import { Agent, type Dispatcher } from 'undici';
 import { isMetadataAddress, isPrivateAddress } from './addresses.ts';
 import {
   BLOCKED_ADDRESS_MESSAGE,
+  PLAIN_HTTP_MESSAGE,
+  PORT_MESSAGE,
   SafeFetchError,
   type SafeFetchErrorCode,
   type SafeFetchErrorReason,
@@ -33,8 +35,8 @@ const MESSAGES = {
   invalid: 'Invalid URL',
   scheme: 'Only https:// URLs are allowed',
   credentials: 'URLs with credentials are not allowed',
-  plainHttp: 'Plain http:// is allowed only for listed private hosts',
-  port: 'Only the default HTTPS port is allowed, other ports only for hosts listed with them',
+  plainHttp: PLAIN_HTTP_MESSAGE,
+  port: PORT_MESSAGE,
   blocked: BLOCKED_ADDRESS_MESSAGE,
   badRedirect: 'Invalid redirect location',
   downgrade: 'Redirect from https:// to http:// was stopped',
@@ -129,7 +131,8 @@ function addressAllowed(
 /**
  * The socket's DNS lookup with the address check inside, so the IP that is validated is exactly the IP that is
  * connected to (no DNS-rebinding window). One disallowed address, or none at all, blocks the whole answer with an
- * error whose code is `EBLOCKED`.
+ * error whose code is `EBLOCKED`; its `onlyPublic` says the answer was non-empty and every refused address public,
+ * so what kept it out was the hop's mode (plain http or another port), not the address.
  */
 export function guardedLookup(
   mode: HopMode,
@@ -140,8 +143,10 @@ export function guardedLookup(
     resolve(hostname, { ...options, all: true }, (error, addresses) => {
       if (error) return callback(error, '', 0);
       const [first] = addresses;
-      if (!first || addresses.some((a) => !addressAllowed(mode, privateHosts, hostname, a.address))) {
-        return callback(Object.assign(new Error('Blocked address'), { code: 'EBLOCKED' }), '', 0);
+      const refused = addresses.filter((a) => !addressAllowed(mode, privateHosts, hostname, a.address));
+      if (!first || refused.length > 0) {
+        const onlyPublic = refused.length > 0 && refused.every((a) => !isPrivateAddress(a.address));
+        return callback(Object.assign(new Error('Blocked address'), { code: 'EBLOCKED', onlyPublic }), '', 0);
       }
       if (options.all) return callback(null, addresses);
       callback(null, first.address, first.family);

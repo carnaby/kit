@@ -53,6 +53,18 @@ const refusal = (code: string, extra: Record<string, unknown> = {}) =>
   expect.objectContaining({ code, ...extra });
 
 describe('the guarded lookup', () => {
+  it('marks a refused answer of only public addresses', async () => {
+    const boxes = parse('box.test:3000');
+    const refused = (...ips: string[]) =>
+      new Promise<unknown>((done) =>
+        guardedLookup('lan', boxes, fakeResolver(ips))('other.test', { all: true }, (err) => done(err)),
+      );
+    expect(await refused('93.184.216.34')).toMatchObject({ code: 'EBLOCKED', onlyPublic: true });
+    expect(await refused('10.0.0.5')).toMatchObject({ code: 'EBLOCKED', onlyPublic: false });
+    expect(await refused('93.184.216.34', '10.0.0.5')).toMatchObject({ code: 'EBLOCKED', onlyPublic: false });
+    expect(await refused()).toMatchObject({ code: 'EBLOCKED', onlyPublic: false });
+  });
+
   it('keeps the public rules without a list, and on public hops', async () => {
     expect(await lookup('public', null, 'api.example.com', '93.184.216.34')).toBe('ok');
     expect(await lookup('public', null, 'api.example.com', '192.168.1.5')).toBe('EBLOCKED');
