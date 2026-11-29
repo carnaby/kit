@@ -621,6 +621,52 @@ describe('anti-goals', () => {
     expect(denied).toEqual([guess, guess]);
   });
 
+  it("a redirect hop redacts only the values of this request, not another owner's remembered value", async () => {
+    // Regression pin: Bob's value is remembered in this process but was not sent in this request, so the redirect
+    // target that carries it stays raw in the error and the audit, and the redactor never confirms a guess.
+    const keyring = newKeyring();
+    const api = await fakeServer((_req, res) => {
+      res.writeHead(302, { location: 'https://other.example/bob-secret-value-77' }).end();
+    });
+    const alice = sealRow(keyring, {
+      ref: 'alice-api',
+      owner: 'alice',
+      binding: httpBinding(api.origin, 'header', 'X-Api-Key'),
+      value: 'alice-secret-value-1',
+    });
+    const bob = sealRow(keyring, {
+      ref: 'bob-api',
+      owner: 'bob',
+      binding: httpBinding('https://bob.example.com', 'header', 'X-Api-Key'),
+      value: 'bob-secret-value-77',
+    });
+    const denied: string[] = [];
+    const audit: AuditSink<TestUse> = {
+      async useDenied(_row, target) {
+        denied.push(target);
+      },
+    };
+    const resolver = new SecretResolver<TestUse>({
+      store: memoryStore([alice, bob]),
+      keyring,
+      aadFor,
+      audit,
+    });
+    await resolver.resolveForHttp('bob-api', 'https://bob.example.com/v1/x', USE);
+
+    const error = await failure(
+      safeFetch(`${api.origin}/v1/x`, undefined, {
+        privateHosts: LOCAL,
+        dnsResolver: fakeResolver(['203.0.113.10']),
+        credentials: [vaultHttpCredential({ resolver, ref: 'alice-api', use: USE })],
+      }),
+    );
+    expect(error).toBeInstanceOf(SecretBindingError);
+    expect((error as SecretBindingError).target).toBe('https://other.example/bob-secret-value-77');
+    expect(denied).toEqual(['https://other.example/bob-secret-value-77']);
+    expect(api.requests).toHaveLength(1);
+  });
+
   it('a swapped row or binding does not decrypt', async () => {
     const canary = createCanary('aad');
     const keyring = newKeyring();
