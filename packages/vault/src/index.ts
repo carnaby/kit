@@ -10,12 +10,18 @@ export {
   SecretsKeyConfigError,
   secretsKeyId,
 } from './cipher.ts';
-export { staticHttpCredential, vaultBindingGuard, vaultHttpCredential } from './credentials.ts';
+export {
+  staticHttpCredential,
+  vaultBindingGuard,
+  vaultHttpCredential,
+  vaultSdkCredential,
+} from './credentials.ts';
 export {
   isSecretError,
   SECRET_ERROR_CODES,
   SecretBindingError,
   type SecretError,
+  type SecretErrorCode,
   SecretNotFoundError,
   SecretsDisabledError,
   SecretUnreadableError,

@@ -1,4 +1,4 @@
-import type { CredentialProvider, HopGuard } from '@carnaby/safe-fetch';
+import type { CredentialProvider, HopContext, HopGuard } from '@carnaby/safe-fetch';
 import { describeRequestTarget, httpBindingMatches } from './binding/http.ts';
 import { describeSecretBinding } from './binding/smtp.ts';
 import type { HttpSecretBinding } from './binding/types.ts';
@@ -16,7 +16,7 @@ export function vaultHttpCredential<U>(options: {
   use: U;
 }): CredentialProvider {
   return (url, hop) =>
-    options.resolver.resolveForHttp(options.ref, url.href, options.use, { redact: hop?.redact });
+    options.resolver.resolveForHttp(options.ref, url.href, options.use, { redact: hopRedactor(hop) });
 }
 
 /**
@@ -33,9 +33,10 @@ export function staticHttpCredential(options: {
     if (!httpBindingMatches(options.binding, url.href).ok) {
       // A redirect target can echo a value sent on an earlier hop of this request: the hop's redactor knows those.
       const target = describeRequestTarget(url.href);
+      const redact = hopRedactor(hop);
       throw new SecretBindingError(
         options.ref,
-        hop?.redact ? hop.redact(target) : target,
+        redact ? redact(target) : target,
         describeSecretBinding(options.binding),
       );
     }
@@ -50,7 +51,8 @@ export function staticHttpCredential(options: {
 
 /**
  * For clients that attach the credential themselves (an LLM SDK): checks the binding on every hop. The key the client
- * attaches is unknown to the hop's redactor unless the caller names it in `SafeFetchOptions.redactValues`.
+ * attaches is unknown to the hop's redactor unless the caller names it in `SafeFetchOptions.redactValues`;
+ * `vaultSdkCredential` returns this guard together with that list.
  */
 export function vaultBindingGuard<U>(options: {
   resolver: Pick<SecretResolver<U>, 'checkHttpUse'>;
@@ -58,5 +60,29 @@ export function vaultBindingGuard<U>(options: {
   use: U;
 }): HopGuard {
   return (url, hop) =>
-    options.resolver.checkHttpUse(options.ref, url.href, options.use, { redact: hop?.redact });
+    options.resolver.checkHttpUse(options.ref, url.href, options.use, { redact: hopRedactor(hop) });
+}
+
+/**
+ * A key that a client attaches itself (an LLM SDK), resolved once for `url`, the address the client will call: the
+ * binding is checked and the use recorded there, and the target of a refusal is not redacted (it is the caller's
+ * own URL). It comes with what `createSafeFetch` needs so the redaction cannot be forgotten: `beforeHop` checks the
+ * binding on every hop, and `redactValues` names the key, so an echo of it is redacted from the response and from
+ * a redirect hop's errors and audit.
+ */
+export async function vaultSdkCredential<U>(options: {
+  resolver: Pick<SecretResolver<U>, 'resolveForHttp' | 'checkHttpUse'>;
+  ref: string;
+  use: U;
+  /** The address the SDK will call; the key is resolved for it (binding check, recordUse). */
+  url: string;
+}): Promise<{ value: string; beforeHop: HopGuard; redactValues: readonly string[] }> {
+  const { resolver, ref, use, url } = options;
+  const { value } = await resolver.resolveForHttp(ref, url, use);
+  return { value, beforeHop: vaultBindingGuard({ resolver, ref, use }), redactValues: [value] };
+}
+
+/** The hop's redactor called on its context, so a `redact` that needs its `this` keeps it; none without a hop. */
+function hopRedactor(hop: HopContext | undefined): ((text: string) => string) | undefined {
+  return hop ? (text) => hop.redact(text) : undefined;
 }

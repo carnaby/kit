@@ -64,6 +64,7 @@ export const SECRET_ERROR_CODES = [
   'SECRET_BINDING_MISMATCH',
   'SECRETS_DISABLED',
 ] as const;
+export type SecretErrorCode = (typeof SECRET_ERROR_CODES)[number];
 
 const SECRET_ERROR_CODE_SET: ReadonlySet<string> = new Set(SECRET_ERROR_CODES);
 

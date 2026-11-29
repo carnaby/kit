@@ -1,18 +1,28 @@
-import { type CredentialProvider, parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
-import { afterEach, describe, expect, it } from 'vitest';
+import {
+  type CredentialProvider,
+  createSafeFetch,
+  type HopContext,
+  parsePrivateHosts,
+  safeFetch,
+} from '@carnaby/safe-fetch';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import {
   getResolvedSecretValues,
   type HttpSecretBinding,
   type ResolveOptions,
   rememberSecretValue,
+  SECRET_ERROR_CODES,
   SecretBindingError,
+  type SecretErrorCode,
   SecretNotFoundError,
   SecretResolver,
   SecretsDisabledError,
   staticHttpCredential,
   vaultBindingGuard,
   vaultHttpCredential,
+  vaultSdkCredential,
 } from '../src/index.ts';
+import { fakeResolver } from '../src/testing/index.ts';
 import {
   aadFor,
   hopAt,
@@ -400,5 +410,110 @@ describe('vault credential providers', () => {
     expect(error).toBeInstanceOf(SecretBindingError);
     expect((error as SecretBindingError).target).toBe(`${server.origin}/v2/[REDACTED]`);
     expect(server.requests.map((r) => r.url)).toEqual(['/v1/start']);
+  });
+});
+
+/** A hop context whose `redact` is a method that needs its `this`, as a class-based context would. */
+class MaskingHop implements HopContext {
+  readonly index = 1;
+  readonly #value: string;
+  constructor(value: string) {
+    this.#value = value;
+  }
+  redact(text: string): string {
+    return text.replaceAll(this.#value, '[MASKED]');
+  }
+}
+
+describe('hop redactor binding', () => {
+  it('calls the hop redactor as a method of its context, in every helper', async () => {
+    const value = 'masked-value-0001';
+    const keyring = newKeyring();
+    const row = sealRow(keyring, { ref: 'api-token', binding: MONITOR, value: 'stored-value-0001' });
+    const resolver = new SecretResolver({ store: memoryStore([row]), keyring, aadFor });
+    const use: TestUse = { client: 'http-step' };
+    const url = new URL(`https://other.example/${value}`);
+    const helpers = [
+      vaultHttpCredential({ resolver, ref: 'api-token', use }),
+      vaultBindingGuard({ resolver, ref: 'api-token', use }),
+      staticHttpCredential({ ref: 'env-key', value: 'static-value-0001', binding: MONITOR }),
+    ];
+    for (const helper of helpers) {
+      const error = await rejection(helper(url, new MaskingHop(value)));
+      expect(error).toBeInstanceOf(SecretBindingError);
+      expect((error as SecretBindingError).target).toBe('https://other.example/[MASKED]');
+    }
+  });
+});
+
+describe('vaultSdkCredential', () => {
+  it('refuses an address outside the binding and returns nothing', async () => {
+    const keyring = newKeyring();
+    const row = sealRow(keyring, { ref: 'llm-api-key', binding: MONITOR, value: 'sdk-refused-key-1' });
+    const store = memoryStore([row]);
+    const audit = memoryAudit();
+    const resolver = new SecretResolver({ store, keyring, aadFor, audit });
+    const use: TestUse = { client: 'llm' };
+    const url = 'https://other.example/sdk-refused-key-1';
+    const error = await rejection(vaultSdkCredential({ resolver, ref: 'llm-api-key', use, url }));
+    expect(error).toBeInstanceOf(SecretBindingError);
+    // The address is the caller's own: nothing is redacted from it.
+    expect((error as SecretBindingError).target).toBe(url);
+    expect(audit.denied).toEqual([{ row, target: url, use }]);
+    expect(store.uses).toEqual([]);
+  });
+
+  it('resolves the key once and pairs it with the binding guard and its redaction, end to end', async () => {
+    const key = 'sdk-attached-key-0001';
+    const server = await startServer((req, res) => {
+      if (req.url === '/v1/echo') {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end(`you sent ${req.headers['x-api-key']}`);
+      } else {
+        res.writeHead(302, { location: `https://other.example/${req.headers['x-api-key']}` }).end();
+      }
+    });
+    const binding: HttpSecretBinding = {
+      kind: 'http',
+      origin: server.origin,
+      pathPrefix: '/v1/',
+      placement: 'header',
+      paramName: 'X-Api-Key',
+    };
+    const keyring = newKeyring();
+    const row = sealRow(keyring, { ref: 'llm-api-key', binding, value: key });
+    const store = memoryStore([row]);
+    const audit = memoryAudit();
+    const resolver = new SecretResolver({ store, keyring, aadFor, audit });
+    const use: TestUse = { client: 'llm' };
+
+    const sdk = await vaultSdkCredential({ resolver, ref: 'llm-api-key', use, url: `${server.origin}/v1/` });
+    expect(sdk.value).toBe(key);
+    expect(sdk.redactValues).toEqual([key]);
+    expect(store.uses).toEqual([{ row, use }]);
+
+    const guarded = createSafeFetch({
+      privateHosts: LOCAL,
+      beforeHop: sdk.beforeHop,
+      redactValues: sdk.redactValues,
+      dnsResolver: fakeResolver(['10.0.0.5']),
+    });
+    // The SDK attaches the key itself, here as a header.
+    const init = { headers: { 'X-Api-Key': sdk.value } };
+    const echoed = await guarded(`${server.origin}/v1/echo`, init);
+    expect(await echoed.text()).toBe('you sent [REDACTED]');
+
+    const error = await rejection(guarded(`${server.origin}/v1/away`, init));
+    expect(error).toBeInstanceOf(SecretBindingError);
+    expect((error as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+    expect(audit.denied).toEqual([{ row, target: 'https://other.example/[REDACTED]', use }]);
+    expect(server.requests.map((r) => r.url)).toEqual(['/v1/echo', '/v1/away']);
+  });
+});
+
+describe('secret error codes', () => {
+  it('derives SecretErrorCode from SECRET_ERROR_CODES', () => {
+    expectTypeOf<SecretErrorCode>().toEqualTypeOf<(typeof SECRET_ERROR_CODES)[number]>();
+    const code: SecretErrorCode = 'SECRET_NOT_FOUND';
+    expect(SECRET_ERROR_CODES).toContain(code);
   });
 });
