@@ -5,6 +5,7 @@ import {
   type HttpSecretBinding,
   isSecretError,
   rememberSecretValue,
+  SECRET_ERROR_CODES,
   SecretBindingError,
   SecretNotFoundError,
   SecretResolver,
@@ -206,6 +207,28 @@ describe('SecretResolver', () => {
     expect(await disabled.getVersion('monitor-token')).toBeNull();
     expect(isSecretError(new SecretNotFoundError('x'))).toBe(true);
     expect(isSecretError(new Error('x'))).toBe(false);
+    expect(SECRET_ERROR_CODES).toEqual(
+      [...SECRET_ERROR_CODES].filter((code, i, all) => all.indexOf(code) === i),
+    );
+    for (const code of SECRET_ERROR_CODES) {
+      expect(isSecretError(Object.assign(new Error('x'), { code }))).toBe(true);
+    }
+  });
+
+  it('reports a row whose AAD cannot be built as unreadable', async () => {
+    for (const thrown of [new TypeError('AAD field contains a control character'), 'x']) {
+      const failing = (): string => {
+        throw thrown;
+      };
+      const broken = new SecretResolver({ store, keyring, aadFor: failing, audit });
+      const uses = store.uses.length;
+      const error = await broken
+        .resolveForHttp('monitor-token', 'https://status.example/x', USE)
+        .catch((e) => e);
+      expect(error).toBeInstanceOf(SecretUnreadableError);
+      expect((error as Error).cause).toBeUndefined();
+      expect(store.uses).toHaveLength(uses);
+    }
   });
 
   it('is disabled without a keyring and then never reads the store', async () => {
@@ -527,6 +550,12 @@ describe('secret errors', () => {
     expect(isSecretError(Object.assign(new Error('x'), { code: 'SOMETHING_ELSE' }))).toBe(false);
     expect(isSecretError(new SecretsKeyConfigError('APP_SECRETS_KEY must be 32 bytes.'))).toBe(false);
     expect(isSecretError(new Error('x'))).toBe(false);
+    expect(SECRET_ERROR_CODES).toEqual(
+      [...SECRET_ERROR_CODES].filter((code, i, all) => all.indexOf(code) === i),
+    );
+    for (const code of SECRET_ERROR_CODES) {
+      expect(isSecretError(Object.assign(new Error('x'), { code }))).toBe(true);
+    }
     expect(isSecretError(null)).toBe(false);
     expect(isSecretError('SECRET_NOT_FOUND')).toBe(false);
     expect(isSecretError({ code: 'SECRET_NOT_FOUND' })).toBe(false);

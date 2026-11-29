@@ -158,7 +158,14 @@ export class SecretResolver<U> {
   }
 
   #open(ref: string, row: SecretRow, keyring: Keyring): string {
-    const value = keyring.open(row.keyId, row.sealed, this.#aadFor(row));
+    let aad: string;
+    try {
+      aad = this.#aadFor(row);
+    } catch {
+      // A row whose AAD cannot be built is damaged; the exception may quote its fields, so it is not kept as a cause.
+      throw new SecretUnreadableError(ref);
+    }
+    const value = keyring.open(row.keyId, row.sealed, aad);
     if (value === null) {
       throw new SecretUnreadableError(ref);
     }

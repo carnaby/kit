@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BINDING_INPUT_ISSUES,
   describeRequestTarget,
   describeSecretBinding,
+  HTTP_BINDING_MISMATCHES,
   type HttpSecretBinding,
   httpBindingMatches,
   parseHttpBindingUrl,
+  SECRET_PARAM_ISSUES,
   SECRET_PATH_PREFIX_MAX,
+  SECRET_VALUE_ISSUES,
   SECRET_VALUE_MAX,
   SECRET_VALUE_MIN_HTTP,
   SecretBindingInputError,
@@ -385,5 +389,62 @@ describe('smtp binding and labels', () => {
     expect(describeSecretBinding(smtp)).toBe('smtp · mailer@example.com@smtp.example.com:587');
     expect(describeRequestTarget('https://x.example/a/b?token=123#f')).toBe('https://x.example/a/b');
     expect(describeRequestTarget('not a url')).toBe('(invalid URL)');
+  });
+});
+
+describe('issue code lists', () => {
+  const unique = (list: readonly string[]): boolean => new Set(list).size === list.length;
+
+  it('exports every issue code as a list', () => {
+    const lists = [BINDING_INPUT_ISSUES, SECRET_PARAM_ISSUES, SECRET_VALUE_ISSUES, HTTP_BINDING_MISMATCHES];
+    expect(lists.every(unique)).toBe(true);
+
+    const inputs: Record<string, string | undefined> = {
+      url_invalid: codeOf('not a url'),
+      scheme_not_allowed: codeOf('ftp://api.example.com/'),
+      credentials_in_url: codeOf('https://user:pw@api.example.com/'),
+      query_or_fragment: codeOf('https://api.example.com/?a=1'),
+      plain_http_not_allowed: codeOf('http://api.example.com/'),
+      path_unsafe: codeOf('https://api.example.com/a%2fb'),
+      path_too_long: codeOf(`https://api.example.com/${'a'.repeat(SECRET_PATH_PREFIX_MAX)}`),
+    };
+    expect([...BINDING_INPUT_ISSUES].sort()).toEqual(Object.keys(inputs).sort());
+    for (const code of BINDING_INPUT_ISSUES) expect(inputs[code]).toBe(code);
+
+    const params: Record<string, string | null> = {
+      param_not_allowed: secretParamIssue('bearer', 'X-Name'),
+      param_missing: secretParamIssue('header', null),
+      header_name_invalid: secretParamIssue('header', 'bad name'),
+      header_reserved: secretParamIssue('header', 'Authorization'),
+      query_name_invalid: secretParamIssue('query', 'bad name'),
+    };
+    expect([...SECRET_PARAM_ISSUES].sort()).toEqual(Object.keys(params).sort());
+    for (const code of SECRET_PARAM_ISSUES) expect(params[code]).toBe(code);
+
+    const http = { kind: 'http', placement: 'bearer' } as const;
+    const values: Record<string, string | null> = {
+      value_empty: secretValueIssue('', http),
+      value_too_long: secretValueIssue('a'.repeat(SECRET_VALUE_MAX + 1), http),
+      value_too_short: secretValueIssue('short', http),
+      value_control_chars: secretValueIssue('abcdefgh\u0001', http),
+      value_not_printable_ascii: secretValueIssue('abcdefghé', http),
+      value_bearer_prefix: secretValueIssue('Bearer abcdefgh', http),
+    };
+    expect([...SECRET_VALUE_ISSUES].sort()).toEqual(Object.keys(values).sort());
+    for (const code of SECRET_VALUE_ISSUES) expect(values[code]).toBe(code);
+
+    const query = { ...BINDING, placement: 'query', paramName: 'api_key' } as const;
+    const reason = (b: Parameters<typeof httpBindingMatches>[0], url: string): string | undefined => {
+      const r = httpBindingMatches(b, url);
+      return r.ok ? undefined : r.reason;
+    };
+    const mismatches: Record<string, string | undefined> = {
+      origin: reason(BINDING, 'https://other.example.com/v1/x'),
+      path: reason(BINDING, 'https://api.example.com/v2/x'),
+      encoding: reason(BINDING, 'https://api.example.com/v1/a%2fb'),
+      param: reason(query, 'https://api.example.com/v1/x?api_key=1'),
+    };
+    expect([...HTTP_BINDING_MISMATCHES].sort()).toEqual(Object.keys(mismatches).sort());
+    for (const code of HTTP_BINDING_MISMATCHES) expect(mismatches[code]).toBe(code);
   });
 });

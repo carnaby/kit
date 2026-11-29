@@ -23,17 +23,21 @@ describe('rekeyRows', () => {
     const lost = sealRow(lostKey, { ref: 'lost', binding: HTTP, value: 'value-of-lost' });
 
     const result = rekeyRows([good, lost], newRing, aadFor);
-    expect(result.unreadable).toEqual([lost.id]);
+    expect(result.unreadable).toEqual([{ id: lost.id, keyId: lost.keyId, reason: 'unknown_key' }]);
     expect(result.updated).toHaveLength(1);
     const [updated] = result.updated;
     expect(updated?.id).toBe(good.id);
+    expect(updated?.fromKeyId).toBe(oldRing.currentKeyId);
     expect(updated?.keyId).toBe(newRing.currentKeyId);
-    expect(Object.keys(updated ?? {}).sort()).toEqual(['id', 'keyId', 'sealed']);
+    expect(Object.keys(updated ?? {}).sort()).toEqual(['fromKeyId', 'id', 'keyId', 'sealed']);
     expect(JSON.stringify(result)).not.toContain('value-of-');
 
     // Applying the update and running again: nothing left but the lost row.
     const applied: SecretRow = { ...good, keyId: updated?.keyId ?? '', sealed: updated?.sealed ?? '' };
-    expect(rekeyRows([applied, lost], newRing, aadFor)).toEqual({ updated: [], unreadable: [lost.id] });
+    expect(rekeyRows([applied, lost], newRing, aadFor)).toEqual({
+      updated: [],
+      unreadable: [{ id: lost.id, keyId: lost.keyId, reason: 'unknown_key' }],
+    });
   });
 
   it('opens a rotated row only with its original AAD and only with the new key', () => {
@@ -54,15 +58,46 @@ describe('rekeyRows', () => {
   it('treats a row whose AAD no longer matches as unreadable', () => {
     const row = sealRow(oldRing, { ref: 'r', binding: HTTP, value: 'secret-value-3' });
     const moved = { ...row, ref: 'moved' };
-    expect(rekeyRows([moved], newRing, aadFor)).toEqual({ updated: [], unreadable: [row.id] });
+    expect(rekeyRows([moved], newRing, aadFor)).toEqual({
+      updated: [],
+      unreadable: [{ id: row.id, keyId: row.keyId, reason: 'not_openable' }],
+    });
   });
 
-  it('lets an aadFor failure propagate instead of counting the row unreadable', () => {
-    const row = sealRow(oldRing, { ref: 'r', binding: HTTP, value: 'secret-value-4' });
+  it('counts a row whose AAD cannot be built as bad_row and goes on', () => {
+    const first = sealRow(oldRing, { ref: 'first', binding: HTTP, value: 'secret-value-4' });
+    const last = sealRow(oldRing, { ref: 'last', binding: HTTP, value: 'secret-value-5' });
+    const broken = { ...sealRow(oldRing, { ref: 'x', binding: HTTP, value: 'secret-value-6' }), ref: 'ab' };
+
+    const result = rekeyRows([first, broken, last], newRing, aadFor);
+    expect(result.updated.map((u) => [u.id, u.fromKeyId])).toEqual([
+      [first.id, oldRing.currentKeyId],
+      [last.id, oldRing.currentKeyId],
+    ]);
+    expect(result.unreadable).toEqual([{ id: broken.id, keyId: broken.keyId, reason: 'bad_row' }]);
+  });
+
+  it('counts a non-Error thrown by aadFor as bad_row', () => {
+    const row = sealRow(oldRing, { ref: 'r', binding: HTTP, value: 'secret-value-7' });
+    for (const thrown of ['x', undefined]) {
+      const failing = (): string => {
+        throw thrown;
+      };
+      expect(rekeyRows([row], newRing, failing).unreadable).toEqual([
+        { id: row.id, keyId: row.keyId, reason: 'bad_row' },
+      ]);
+    }
+  });
+
+  it('reports an unknown key without building the AAD', () => {
+    const lostKey = new Keyring({ current: randomBytes(32), keyIdLabel: KEY_ID_LABEL });
+    const row = sealRow(lostKey, { ref: 'r', binding: HTTP, value: 'secret-value-8' });
     const failing = (): string => {
-      throw new TypeError('AAD field contains a control character');
+      throw new Error('must not be called');
     };
-    expect(() => rekeyRows([row], newRing, failing)).toThrow(TypeError);
+    expect(rekeyRows([row], newRing, failing).unreadable).toEqual([
+      { id: row.id, keyId: row.keyId, reason: 'unknown_key' },
+    ]);
   });
 
   it('does not call aadFor for rows it skips', () => {

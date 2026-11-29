@@ -57,12 +57,15 @@ export type SecretError =
   | SecretBindingError
   | SecretsDisabledError;
 
-const SECRET_ERROR_CODES: ReadonlySet<string> = new Set([
+/** Every `code` a `SecretError` can carry. */
+export const SECRET_ERROR_CODES = [
   'SECRET_NOT_FOUND',
   'SECRET_UNREADABLE',
   'SECRET_BINDING_MISMATCH',
   'SECRETS_DISABLED',
-]);
+] as const;
+
+const SECRET_ERROR_CODE_SET: ReadonlySet<string> = new Set(SECRET_ERROR_CODES);
 
 /**
  * By `code`, not `instanceof`: a bundler may put this module into several chunks, each with its own classes. A
@@ -73,6 +76,6 @@ export function isSecretError(error: unknown): error is SecretError {
     error instanceof Error &&
     'code' in error &&
     typeof error.code === 'string' &&
-    SECRET_ERROR_CODES.has(error.code)
+    SECRET_ERROR_CODE_SET.has(error.code)
   );
 }

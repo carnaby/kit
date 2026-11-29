@@ -26,14 +26,17 @@ export const SECRET_VALUE_MAX = 4096;
 export const SECRET_VALUE_MIN_HTTP = 8;
 export const SECRET_PATH_PREFIX_MAX = 200;
 
-export type BindingInputIssue =
-  | 'url_invalid'
-  | 'scheme_not_allowed'
-  | 'credentials_in_url'
-  | 'query_or_fragment'
-  | 'plain_http_not_allowed'
-  | 'path_unsafe'
-  | 'path_too_long';
+/** Every code of a binding address that cannot be used. */
+export const BINDING_INPUT_ISSUES = [
+  'url_invalid',
+  'scheme_not_allowed',
+  'credentials_in_url',
+  'query_or_fragment',
+  'plain_http_not_allowed',
+  'path_unsafe',
+  'path_too_long',
+] as const;
+export type BindingInputIssue = (typeof BINDING_INPUT_ISSUES)[number];
 
 const MESSAGES: Record<BindingInputIssue, string> = {
   url_invalid: 'The address is not a valid URL.',

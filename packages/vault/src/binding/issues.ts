@@ -1,20 +1,26 @@
 import { hasControlCharacter } from './path.ts';
 import { SECRET_VALUE_MAX, SECRET_VALUE_MIN_HTTP, type SecretPlacement } from './types.ts';
 
-export type ParamIssue =
-  | 'param_not_allowed'
-  | 'param_missing'
-  | 'header_name_invalid'
-  | 'header_reserved'
-  | 'query_name_invalid';
+/** Every code `secretParamIssue` can return. */
+export const SECRET_PARAM_ISSUES = [
+  'param_not_allowed',
+  'param_missing',
+  'header_name_invalid',
+  'header_reserved',
+  'query_name_invalid',
+] as const;
+export type ParamIssue = (typeof SECRET_PARAM_ISSUES)[number];
 
-export type ValueIssue =
-  | 'value_empty'
-  | 'value_too_long'
-  | 'value_too_short'
-  | 'value_control_chars'
-  | 'value_not_printable_ascii'
-  | 'value_bearer_prefix';
+/** Every code `secretValueIssue` can return. */
+export const SECRET_VALUE_ISSUES = [
+  'value_empty',
+  'value_too_long',
+  'value_too_short',
+  'value_control_chars',
+  'value_not_printable_ascii',
+  'value_bearer_prefix',
+] as const;
+export type ValueIssue = (typeof SECRET_VALUE_ISSUES)[number];
 
 const HEADER_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/;
 const QUERY_NAME = /^[A-Za-z0-9_.~-]{1,64}$/;

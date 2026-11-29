@@ -13,6 +13,7 @@ export {
 export { staticHttpCredential, vaultBindingGuard, vaultHttpCredential } from './credentials.ts';
 export {
   isSecretError,
+  SECRET_ERROR_CODES,
   SecretBindingError,
   type SecretError,
   SecretNotFoundError,
@@ -20,7 +21,12 @@ export {
   SecretUnreadableError,
 } from './errors.ts';
 export { getResolvedSecretValues, rememberSecretValue, sanitize } from './redaction.ts';
-export { type RekeyResult, rekeyRows } from './rekey.ts';
+export {
+  REKEY_UNREADABLE_REASONS,
+  type RekeyResult,
+  type RekeyUnreadableReason,
+  rekeyRows,
+} from './rekey.ts';
 export {
   type AuditSink,
   type ResolveOptions,

@@ -337,14 +337,15 @@ applied to log lines and error messages. The set is never emptied, also after a 
 
 Set the new key as the current one and move the old key to the previous ones; reads use whichever key a row names. Then
 reseal the rows. `rekeyRows` is pure: it opens each row sealed under an older key and seals it again with the current key,
-under the same AAD. It returns what to write back and the ids it could not open (unknown key, damaged ciphertext or a
-changed AAD).
+under the same AAD. It returns what to write back and the rows it could not reseal, each with its `keyId` and a
+`reason`: `unknown_key` (the key is not configured), `not_openable` (damaged ciphertext or a changed AAD) or `bad_row`
+(`aadFor` threw, so the row is malformed).
 
 Do the read and the write in **one transaction**, and lock the rows you read (`SELECT ... FOR UPDATE` on PostgreSQL; on SQLite start the transaction with `BEGIN IMMEDIATE`), so
 a secret replaced meanwhile is not overwritten with a stale value.
 
 ```ts
-import { type Keyring, rekeyRows, type SecretRow } from '@carnaby/vault';
+import { type Keyring, type RekeyResult, rekeyRows, type SecretRow } from '@carnaby/vault';
 import { aadFor } from './aad.ts';
 import { rowOf } from './store.ts';
 
@@ -354,7 +355,7 @@ interface Tx {
 declare function transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
 declare const keyring: Keyring;
 
-export async function rotate(): Promise<string[]> {
+export async function rotate(): Promise<RekeyResult['unreadable']> {
   return transaction(async (tx) => {
     const found = await tx.query('SELECT * FROM secrets WHERE key_id <> $1 FOR UPDATE', [
       keyring.currentKeyId,

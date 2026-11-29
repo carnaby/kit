@@ -52,7 +52,9 @@ export function parseHttpBindingUrl(
   return { origin: url.origin, pathPrefix };
 }
 
-export type HttpBindingMismatch = 'origin' | 'path' | 'encoding' | 'param';
+/** Every reason `httpBindingMatches` can refuse a URL. */
+export const HTTP_BINDING_MISMATCHES = ['origin', 'path', 'encoding', 'param'] as const;
+export type HttpBindingMismatch = (typeof HTTP_BINDING_MISMATCHES)[number];
 
 /** Whether a request to `url` may carry a secret with this binding. Checked on every hop. */
 export function httpBindingMatches(
