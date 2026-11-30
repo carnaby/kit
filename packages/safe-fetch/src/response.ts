@@ -140,7 +140,7 @@ function redactedBody(bytes: Buffer, redactor: EchoRedactor): Buffer | string {
   const json = redactor.jsonText(text);
   if (json !== null) {
     if (!redactor.leftOver(json)) return json === text ? bytes : json;
-    return redactor.text(json);
+    return redactor.text(json, true);
   }
   // Nothing echoed: binary stays intact.
   return redactor.contains(text) ? redactor.text(text) : bytes;

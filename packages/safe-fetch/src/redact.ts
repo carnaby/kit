@@ -41,10 +41,11 @@ interface Matcher {
   /** The length of the longest needle made of digits only; 0 when there is none. */
   digits: number;
   /**
-   * Whether a value holds JSON punctuation (`"`, `,`, `:`, a bracket or a brace): only such a value can reach from one
-   * token of a JSON text into the next.
+   * Whether a value holds a double quote. Only a string token has spellings other than the literal one (escapes,
+   * percent encoding, base64), and a value can leave a string token only through its closing quote, which no decoding
+   * removes: so only such a value can be spelled across tokens in anything but its literal form.
    */
-  punctuated: boolean;
+  quoted: boolean;
 }
 
 function matcher(values: readonly string[]): Matcher {
@@ -78,7 +79,7 @@ function matcher(values: readonly string[]): Matcher {
       // Longest first, so a shorter form never splits a longer one.
       .sort((a, b) => b.length - a.length),
     digits,
-    punctuated: values.some((v) => /[",:[\]{}]/.test(v)),
+    quoted: values.some((v) => v.includes('"')),
   };
 }
 
@@ -94,29 +95,102 @@ const JSON_ESCAPES: Readonly<Record<string, string>> = {
 };
 
 const PERCENT_ESCAPE = /%[0-9a-fA-F]{2}/;
+/** Percent runs up to this many bytes are decoded by hand; longer ones, or any outside ASCII, through a Buffer. */
+const SHORT_RUN = 64;
+
+const isHex = (c: number): boolean =>
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
+
+/**
+ * The pieces of a decoded string, joined a few thousand at a time. The decoders are loops rather than a regular
+ * expression with a callback, which keeps a record of every match alive until the end of the string: for a long
+ * string full of escapes that was hundreds of MB. Here only the output is kept.
+ */
+class Pieces {
+  readonly #chunks: string[] = [];
+  #parts: string[] = [];
+
+  push(piece: string): void {
+    this.#parts.push(piece);
+    if (this.#parts.length >= 8192) {
+      this.#chunks.push(this.#parts.join(''));
+      this.#parts = [];
+    }
+  }
+
+  end(): string {
+    this.#chunks.push(this.#parts.join(''));
+    return this.#chunks.join('');
+  }
+}
 
 /** Decodes every run of %XX, leaving malformed escapes as they are; invalid UTF-8 becomes U+FFFD. */
 function percentDecode(s: string): string {
-  return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
-    // ASCII, the common case, without a Buffer for every run.
-    let ascii = '';
-    for (let k = 0; k < run.length; k += 3) {
-      const byte = Number.parseInt(run.slice(k + 1, k + 3), 16);
-      if (byte > 0x7f) return Buffer.from(run.replace(/%/g, ''), 'hex').toString('utf8');
-      ascii += String.fromCharCode(byte);
+  let at = s.indexOf('%');
+  const out = new Pieces();
+  let last = 0;
+  while (at !== -1) {
+    let end = at;
+    let ascii = true;
+    while (s.charCodeAt(end) === 0x25 && isHex(s.charCodeAt(end + 1)) && isHex(s.charCodeAt(end + 2))) {
+      // A first hex digit above 7 is a byte above 0x7f.
+      if (s.charCodeAt(end + 1) > 0x37) ascii = false;
+      end += 3;
     }
-    return ascii;
-  });
+    if (end === at) {
+      at = s.indexOf('%', at + 1);
+      continue;
+    }
+    out.push(s.slice(last, at));
+    if (ascii && end - at <= 3 * SHORT_RUN) {
+      let run = '';
+      for (let k = at; k < end; k += 3)
+        run += String.fromCharCode(Number.parseInt(s.slice(k + 1, k + 3), 16));
+      out.push(run);
+    } else {
+      out.push(Buffer.from(s.slice(at, end).replace(/%/g, ''), 'hex').toString('utf8'));
+    }
+    last = end;
+    at = s.indexOf('%', end);
+  }
+  if (last === 0) return s;
+  out.push(s.slice(last));
+  return out.end();
 }
 
 /** One pass over every JSON escape, so `\\"` is a backslash followed by a quote, not an escaped quote. */
 function unescapeJson(s: string): string {
-  return s.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (_, code: string) =>
-    code.length === 5
-      ? String.fromCharCode(Number.parseInt(code.slice(1), 16))
-      : (JSON_ESCAPES[code] ?? code),
-  );
+  let at = s.indexOf('\\');
+  const out = new Pieces();
+  let last = 0;
+  while (at !== -1) {
+    let decoded: string | undefined;
+    let length = 2;
+    if (s.charCodeAt(at + 1) === 0x75) {
+      if ([2, 3, 4, 5].every((k) => isHex(s.charCodeAt(at + k)))) {
+        decoded = String.fromCharCode(Number.parseInt(s.slice(at + 2, at + 6), 16));
+        length = 6;
+      }
+    } else {
+      const code = s.charAt(at + 1);
+      decoded = Object.hasOwn(JSON_ESCAPES, code) ? JSON_ESCAPES[code] : undefined;
+    }
+    if (decoded === undefined) {
+      at = s.indexOf('\\', at + 1);
+      continue;
+    }
+    out.push(s.slice(last, at));
+    out.push(decoded);
+    last = at + length;
+    at = s.indexOf('\\', last);
+  }
+  if (last === 0) return s;
+  out.push(s.slice(last));
+  return out.end();
 }
+
+/** The decoders, for tests that compare them with the regular expressions they replace. */
+export const decoders = { percentDecode, unescapeJson };
 
 /**
  * Whether a string carries a value in any spelling we decode, without case: as is and with JSON escapes undone level
@@ -254,8 +328,16 @@ function redactJsonText(m: Matcher, text: string): string | null {
     }
     i = j + 1;
     const raw = text.slice(start + 1, j);
+    /**
+     * The string written back: scrubbed, or replaced whole when its raw spelling still carries a value (a partial
+     * replacement can leave another spelling that only decoding the written-back escapes shows).
+     */
+    const writeBack = (value: string): string => {
+      const scrubbed = JSON.stringify(scrub(m, value, true));
+      return contains(m, scrubbed.slice(1, -1), DECODE_ROUNDS + 1) ? JSON.stringify(REDACTED) : scrubbed;
+    };
     if (!escaped) {
-      if (contains(m, raw)) replace(start, i, JSON.stringify(scrub(m, raw)));
+      if (contains(m, raw)) replace(start, i, writeBack(raw));
       return true;
     }
     // The raw text undoes its JSON escapes into the value on its first level, so one check with one more round covers
@@ -263,7 +345,7 @@ function redactJsonText(m: Matcher, text: string): string | null {
     // backslash, say): then the whole string goes, so no stray backslash is left to break the JSON.
     if (contains(m, raw, DECODE_ROUNDS + 1)) {
       const value = JSON.parse(text.slice(start, i)) as string;
-      replace(start, i, JSON.stringify(contains(m, value) ? scrub(m, value) : REDACTED));
+      replace(start, i, contains(m, value) ? writeBack(value) : JSON.stringify(REDACTED));
     }
     return true;
   };
@@ -436,10 +518,11 @@ function replaceForms(forms: readonly string[], s: string): string {
 
 /**
  * Plain spellings are replaced in place so the rest stays readable; if any other spelling is still found (another
- * encoding, base64, escapes), the whole string is replaced.
+ * encoding, base64, escapes), the whole string is replaced. `holds` is true when the caller already knows that `s`
+ * carries a value, which saves a pass over it.
  */
-function scrub(m: Matcher, s: string): string {
-  if (!contains(m, s)) return s;
+function scrub(m: Matcher, s: string, holds = false): string {
+  if (!holds && !contains(m, s)) return s;
   const partial = replaceForms(m.forms, s);
   return partial === REDACTED || contains(m, partial) ? REDACTED : partial;
 }
@@ -451,7 +534,8 @@ function scrub(m: Matcher, s: string): string {
 export interface EchoRedactor {
   /** Whether a string carries any spelling of a value. */
   contains(text: string): boolean;
-  text(text: string): string;
+  /** Plain-text redaction; `holds` is true when the text is already known to carry a value. */
+  text(text: string, holds?: boolean): string;
   /** Parsed JSON: keys, strings, and numbers that spell a digits-only value. */
   json(value: unknown): unknown;
   /**
@@ -461,9 +545,10 @@ export interface EchoRedactor {
   jsonText(text: string): string | null;
   /**
    * Whether the output of `jsonText` still carries a value: one spelled partly by the JSON structure, across tokens,
-   * with the contents of the tokens escaped or not. Only a value with JSON punctuation can reach from one token into
-   * the next, so for any other value it is enough to look for the needles as they are (a value equal to `true`, say);
-   * a value with punctuation gets the full check, with every decoding.
+   * with the contents of the tokens escaped or not. Only a value with a double quote can leave a string token, the one
+   * kind of token with other spellings; any other value can span tokens only as it is (`true`, `1234,5678`), so its
+   * needles are looked for as they are, without case and with "+" read as a space. A value with a double quote gets
+   * the full check, with every decoding, which costs a pass over the whole result.
    */
   leftOver(json: string): boolean;
 }
@@ -482,13 +567,13 @@ export function echoRedactor(values: readonly string[]): EchoRedactor {
   const m = matcher(usable);
   return {
     contains: (t) => contains(m, t),
-    text: (t) => scrub(m, t),
+    text: (t, holds) => scrub(m, t, holds),
     json: (v) => redactValue(m, v),
     jsonText: (t) => redactJsonText(m, t),
     leftOver: (json) => {
-      if (m.punctuated) return contains(m, json);
-      const lower = json.toLowerCase();
-      return m.needles.some((n) => lower.includes(n));
+      if (m.quoted) return contains(m, json);
+      const lower = m.spaced ? json.toLowerCase().replace(/\+/g, ' ') : json.toLowerCase();
+      return (m.spaced ?? m.needles).some((n) => lower.includes(n));
     },
   };
 }

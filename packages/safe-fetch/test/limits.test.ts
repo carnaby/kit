@@ -1123,6 +1123,11 @@ describe('echo redaction of JSON bodies', () => {
       { value: 'user-1234","pass/5678', body: '["user-1234","pass%2F5678"]', secret: '5678' },
       { value: 'user 1234","pass 5678', body: '["user+1234","pass+5678"]', secret: '5678' },
       { value: 'Q-1234","P/5678', body: '["q-1234","p\\u002f5678"]', secret: '5678' },
+      // Only a value with a double quote can leave a string token; the quote is what crosses into the structure.
+      { value: 'pass/5678"', body: '["pass\\/5678"]', secret: '5678' },
+      // Without a quote, a value spans tokens only as it is, with "+" read as a space and in any case.
+      { value: '1e 9,2e 9', body: '[1e+9,2e+9]', secret: '2e+9' },
+      { value: ' 1e 9', body: '{"a": 1E+9}', secret: '1E+9' },
     ];
     const server = await startServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://x');

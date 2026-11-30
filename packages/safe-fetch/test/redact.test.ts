@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { redactEcho, redactEchoJson } from '../src/index.ts';
-import { echoRedactor, redactHeaders } from '../src/redact.ts';
+import { decoders, echoRedactor, redactHeaders } from '../src/redact.ts';
 
 const R = '[REDACTED]';
 /** A value with characters that encoders treat differently: "/", "+", "=", a space and "~". */
@@ -132,7 +132,7 @@ describe('echo redaction', () => {
   });
 
   it('decodes percent escapes of letters outside ASCII', () => {
-    const value = 'heslo-čučoriedka-42';
+    const value = 'value-\u00e9\u00e8\u00e0-42';
     // Every byte as %XX, so it is none of the forms replaced in place and only decoding finds it.
     const once = Buffer.from(value, 'utf8').toString('hex').replace(/../g, '%$&');
     expect(redactEcho(`x ${once} y`, [value])).toBe(R);
@@ -141,7 +141,7 @@ describe('echo redaction', () => {
 
   it('replaces a whole string that changes length when lowercased, so no part of a value is left', () => {
     // Positions in the lowercase copy shift by one for each U+0130 before the value.
-    expect(redactEcho('İİİ token-12345 tail', ['token-12345'])).toBe(R);
+    expect(redactEcho('\u0130\u0130\u0130 token-12345 tail', ['token-12345'])).toBe(R);
   });
 
   it('catches a value JSON-escaped more than once in text', () => {
@@ -300,6 +300,15 @@ describe('redaction of JSON text', () => {
     );
   });
 
+  it('checks a partly replaced string token again in its raw spelling', () => {
+    // The plain echo at the end is replaced in place; the token written back still spells the value once its
+    // percent escape is decoded, so the whole string goes.
+    const bs = '\\';
+    const value = `a${bs}nb-12345678`;
+    const text = `["a${bs}n%62-12345678 and a${bs}${bs}nb-12345678",7]`;
+    expect(echoRedactor([value]).jsonText(text)).toBe(`["${R}",7]`);
+  });
+
   it('catches a value under four levels of JSON inside a string token', () => {
     const value = 'nested/tok+en=1';
     // Each level escapes the one inside it; "/" is escaped too, as PHP does, so no level spells the value literally.
@@ -337,6 +346,12 @@ describe('redaction of numbers', () => {
     expect(json(long, text)).toEqual([R, R, R, 7]);
     expect(json('1000000000000000000000', '[1e21,1E+21,10e20,7]')).toEqual([R, R, R, 7]);
     expect(json('100000000000000000000000', '[1e23,7]')).toEqual([R, 7]);
+  });
+
+  it('checks an integer of more than 15 digits as JavaScript prints it', () => {
+    // 12345678901234567890 prints as 12345678901234567000, as the parsed walk sees it.
+    expect(json('12345678901234567000', '[12345678901234567890,7]')).toEqual([R, 7]);
+    expect(redactEchoJson([Number('12345678901234567890')], ['12345678901234567000'])).toEqual([R]);
   });
 
   it('checks a number in parsed JSON as the JSON text pass checks its spelling', () => {
@@ -429,6 +444,93 @@ describe('cost of echo redaction', () => {
     );
     expect(child.stderr.includes('heap out of memory'), child.stderr.slice(0, 300)).toBe(false);
     expect(child.stdout.trim()).toBe('not json');
+  });
+
+  it('decodes 5 MB of escapes in a 64 MB heap, JSON or not, for any value', () => {
+    // A regex with a callback kept a record of every escape until the end of the string: hundreds of MB.
+    const source = pathToFileURL(fileURLToPath(new URL('../src/redact.ts', import.meta.url))).href;
+    const script = `const { echoRedactor } = await import(${JSON.stringify(source)});
+      const bs = String.fromCharCode(92);
+      const size = 5 * 1024 * 1024;
+      const strings = (unit) => '[' + (JSON.stringify(unit) + ',').repeat(Math.floor(size / (unit.length * 2 + 3))) + '0]';
+      const shapes = {
+        backslashes: strings(bs.repeat(16) + 'abcdefgh'),
+        slashes: strings('a/b/c/d/e/f/g/h/'.replace(/\\//g, bs + '/')),
+        long: JSON.stringify(('%2525252541+' + bs + bs + 'n').repeat(Math.floor(size / 22))),
+      };
+      for (const [name, text] of Object.entries(shapes)) {
+        for (const value of ['user:pass/word', 'user_pass/word']) {
+          const r = echoRedactor([value]);
+          const json = r.jsonText(text);
+          if (json === null || r.leftOver(json)) throw new Error(name + ' ' + value);
+          if (r.contains('x' + text)) throw new Error('text ' + name);
+        }
+      }
+      console.log('done');`;
+    const child = spawnSync(
+      process.execPath,
+      ['--max-old-space-size=64', '--input-type=module', '--eval', script],
+      { encoding: 'utf8', timeout: 120_000 },
+    );
+    expect(child.stderr.includes('heap out of memory'), child.stderr.slice(0, 300)).toBe(false);
+    expect(child.stdout.trim(), child.stderr.slice(0, 300)).toBe('done');
+  }, 130_000);
+
+  it('looks at a JSON result again only literally unless a value holds a double quote', () => {
+    // A value with ":" or "," cannot leave a string token without its quote; only a "-value needs every decoding
+    // of the whole result, which costs the memory and time of a whole-text pass.
+    const unit = JSON.stringify('a/b/c/d/'.replace(/\//g, '\\/'));
+    const text = `[${`${unit},`.repeat(20_000)}0]`;
+    for (const [value, passes] of [
+      ['user:pass,word', 1],
+      ['user"pass', 2],
+    ] as const) {
+      const redactor = echoRedactor([value]);
+      const json = redactor.jsonText(text) ?? '';
+      const lowercase = vi.spyOn(String.prototype, 'toLowerCase');
+      try {
+        expect(redactor.leftOver(json), value).toBe(false);
+        const whole = lowercase.mock.contexts.filter((s) => String(s).length > 100_000).length;
+        if (passes === 1) expect(whole, value).toBe(1);
+        else expect(whole, value).toBeGreaterThan(1);
+      } finally {
+        lowercase.mockRestore();
+      }
+    }
+  });
+
+  it('decodes with loops exactly as the regular expressions did', () => {
+    // The former decoders, kept here as the reference.
+    const escapes: Record<string, string> = {
+      '"': '"',
+      '\\': '\\',
+      '/': '/',
+      b: '\b',
+      f: '\f',
+      n: '\n',
+      r: '\r',
+      t: '\t',
+    };
+    const unescapeRef = (s: string) =>
+      s.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (_, code: string) =>
+        code.length === 5 ? String.fromCharCode(Number.parseInt(code.slice(1), 16)) : (escapes[code] ?? code),
+      );
+    const percentRef = (s: string) =>
+      s.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => Buffer.from(run.replace(/%/g, ''), 'hex').toString('utf8'));
+    let seed = 1130;
+    const next = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    };
+    // biome-ignore format: a table of fragments reads better on a few lines
+    const pieces = ['\\', '\\\\', '\\u', '\\u00', '\\u0041', '\\uD83D', '\\uDE00', '\\uzz12', '\\n', '\\x', '"', '/', 'u',
+      '%', '%4', '%41', '%2F', '%25', '%C4%8D', '%F0%9F%98%80', '%FF', '%c4', '%zz', 'a', 'B', '0', 'f', '+', ' ', '\u0130'];
+    for (let round = 0; round < 20_000; round += 1) {
+      const length = round < 19_990 ? Math.floor(next() * 12) : 2000 + Math.floor(next() * 4000);
+      const s = Array.from({ length }, () => pieces[Math.floor(next() * pieces.length)]).join('');
+      expect(decoders.unescapeJson(s), s).toBe(unescapeRef(s));
+      expect(decoders.percentDecode(s), s).toBe(percentRef(s));
+    }
   });
 
   it('spends no work on the exponent of a number when no value is digits-only', () => {
