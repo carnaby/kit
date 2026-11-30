@@ -1069,30 +1069,47 @@ describe('echo redaction of JSON bodies', () => {
     return res.text();
   }
 
-  it('redacts an echo in a 5 MB JSON body in about the time the body takes without one', async () => {
+  it('redacts an echo at the end of a 5 MB JSON body and keeps the rest byte for byte', async () => {
+    // The cost of these shapes is measured on the redactor itself, in redact.test.ts.
     const bodies: Record<string, string> = {
       '/numbers': fiveMb('1234', `"${NUMERIC}"`),
       '/arrays': fiveMb('[]', `"${NUMERIC}"`),
-      '/percent': fiveMb('"a%b"', `"${NUMERIC}"`),
+      '/percent': fiveMb('"a%2Fb_0123456"', `"${NUMERIC}"`),
       '/objects': fiveMb('{"a":1}', `"${NUMERIC}"`),
     };
     const server = await bodyServer(bodies);
-    for (const path of Object.keys(bodies)) {
-      const plainStart = performance.now();
-      await (await safeFetch(`${server.origin}${path}`, undefined, { privateHosts: LOCAL })).text();
-      const plainMs = performance.now() - plainStart;
-      const echoStart = performance.now();
+    for (const [path, body] of Object.entries(bodies)) {
       const text = await fetchText(`${server.origin}${path}`, NUMERIC);
-      const echoMs = performance.now() - echoStart;
-      expect(text.endsWith(`,"${R}"]`), path).toBe(true);
-      expect(text.includes(NUMERIC), path).toBe(false);
-      // 0.1.0 took 0.7 to 1.5 s here: a reviver, a rebuilt tree and a re-serialisation on the main thread.
-      expect(
-        echoMs,
-        `${path}: ${echoMs.toFixed(0)} ms, without an echo ${plainMs.toFixed(0)} ms`,
-      ).toBeLessThan(3 * plainMs + 250);
+      expect(text === body.replace(`"${NUMERIC}"]`, `"${R}"]`), path).toBe(true);
     }
   }, 30_000);
+
+  it('falls back to plain-text redaction when an echo survives the JSON pass', async () => {
+    const structured = '{"client_id":"abc","secret":"xyz123456"}';
+    const bodies: Record<string, string> = {
+      // The value is itself JSON, echoed as structure; a value across two tokens; a value equal to a literal.
+      '/structure': `{"received":${structured},"keep":1}`,
+      '/tokens': '[1234,5678]',
+      '/literal': '{"ok":true}',
+    };
+    const values: Record<string, string> = {
+      '/structure': structured,
+      '/tokens': '1234,5678',
+      '/literal': 'true',
+    };
+    const server = await bodyServer(bodies);
+    for (const type of ['text/plain', 'application/json']) {
+      for (const path of Object.keys(bodies)) {
+        const label = `${path} ${type}`;
+        const text = await fetchText(
+          `${server.origin}${path}?type=${encodeURIComponent(type)}`,
+          values[path] ?? '',
+        );
+        expect(text, label).toContain(R);
+        expect(text, label).not.toContain(path === '/literal' ? 'true' : path === '/tokens' ? '5678' : 'xyz');
+      }
+    }
+  });
 
   it('redacts a number echoed a million levels deep and keeps the body valid JSON', async () => {
     const depth = 1_000_000;

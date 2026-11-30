@@ -80,11 +80,11 @@ const tooLarge = (hop: number): SafeFetchError =>
   new SafeFetchError('too_large', 'Response is larger than the allowed limit', { hop, phase: 'response' });
 
 /**
- * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole: with one
- * level of JSON escaping, the longest spelling the matcher decodes is 14 bytes per byte of the value (a byte
- * percent-encoded four times over, with each `%` written as a six-character JSON unicode escape), so 16 per byte
- * covers every one of them. JSON escaped again (JSON inside a JSON string) grows without such a bound: those
- * spellings are caught whole, and only partly when the cut splits them.
+ * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole. 16 per
+ * byte of the value covers the spellings a server writes: the value as is, JSON-escaped (`\u00XX`, 6 bytes), URL-
+ * encoded up to four times over (9 bytes), and that with each `%` as `%` (14 bytes). Longer spellings the
+ * matcher still decodes (every character of a quadruple percent-encoding as `\u00XX`, 54 bytes; JSON inside a JSON
+ * string) are caught whole, and only partly when the cut splits them.
  */
 const SLACK_PER_VALUE_BYTE = 16;
 
@@ -130,13 +130,14 @@ async function readCapped(
 
 /**
  * A whole body with echoed values redacted; one with nothing echoed goes out byte for byte. A body that is JSON,
- * whatever its content type says, keeps every token that carries no value as it is and stays valid JSON; any other
- * body gets plain-text redaction.
+ * whatever its content type says, keeps every token that carries no value as it is and stays valid JSON, unless an
+ * echo survives the token pass (a value that is itself JSON echoed as structure, or one spread over two tokens): then,
+ * like any other body, it gets plain-text redaction, and redaction wins over validity.
  */
 function redactedBody(bytes: Buffer, redactor: EchoRedactor): Buffer | string {
   const text = bytes.toString('utf8');
   const json = redactor.jsonText(text);
-  if (json !== null) return json === text ? bytes : json;
+  if (json !== null && !redactor.literal(json)) return json === text ? bytes : json;
   // Nothing echoed: binary stays intact.
   return redactor.contains(text) ? redactor.text(text) : bytes;
 }

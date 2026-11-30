@@ -27,13 +27,17 @@ interface Matcher {
   /** The length of the shortest and the longest needle. */
   shortest: number;
   longest: number;
-  /** Whether a needle has a space, the only case where "+" read as a space can matter. */
-  space: boolean;
   /**
-   * The value as is, JSON-escaped and in the two common URL encodings, matched without case, for a readable
-   * partial redaction.
+   * When a needle has a space (the only case where "+" read as a space can matter): the needles with every "+" as a
+   * space, matched against spellings with every "+" as a space. One spelling then stands for both readings of "+":
+   * decoding neither makes nor consumes a "+", except %2B, where the match only widens.
    */
-  spans: RegExp;
+  spaced: string[] | null;
+  /**
+   * The value as is, JSON-escaped and in the two common URL encodings, lowercased, longest first: replaced in place
+   * for a readable partial redaction.
+   */
+  forms: string[];
 }
 
 function matcher(values: readonly string[]): Matcher {
@@ -41,23 +45,29 @@ function matcher(values: readonly string[]): Matcher {
     const significant = /^\d+$/.test(v) ? v.replace(/^0+/, '') : '';
     return [v, ...base64Cores(v), ...(significant.length >= MIN_NUMERIC_NEEDLE ? [significant] : [])];
   });
-  const spans = values
-    .flatMap((v) => [
-      v,
-      JSON.stringify(v).slice(1, -1),
-      encodeURIComponent(v),
-      new URLSearchParams({ v }).toString().slice(2),
-    ])
-    // Longest first, so a shorter form never splits a longer one.
-    .sort((a, b) => b.length - a.length)
-    .map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const forms = values.flatMap((v) => [
+    v,
+    JSON.stringify(v).slice(1, -1),
+    encodeURIComponent(v),
+    new URLSearchParams({ v }).toString().slice(2),
+  ]);
   const lowered = [...new Set(needles.map((n) => n.toLowerCase()))].filter((n) => n.length > 0);
+  // A loop, not Math.min(...): a spread of tens of thousands of needles overflows the call stack.
+  let shortest = Number.POSITIVE_INFINITY;
+  let longest = 0;
+  for (const n of lowered) {
+    shortest = Math.min(shortest, n.length);
+    longest = Math.max(longest, n.length);
+  }
   return {
     needles: lowered,
-    shortest: Math.min(...lowered.map((n) => n.length)),
-    longest: Math.max(...lowered.map((n) => n.length)),
-    space: lowered.some((n) => n.includes(' ')),
-    spans: new RegExp(spans.join('|'), 'gi'),
+    shortest,
+    longest,
+    spaced: lowered.some((n) => n.includes(' ')) ? lowered.map((n) => n.replace(/\+/g, ' ')) : null,
+    forms: [...new Set(forms.map((f) => f.toLowerCase()))]
+      .filter((f) => f.length > 0)
+      // Longest first, so a shorter form never splits a longer one.
+      .sort((a, b) => b.length - a.length),
   };
 }
 
@@ -76,9 +86,16 @@ const PERCENT_ESCAPE = /%[0-9a-fA-F]{2}/;
 
 /** Decodes every run of %XX, leaving malformed escapes as they are; invalid UTF-8 becomes U+FFFD. */
 function percentDecode(s: string): string {
-  return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) =>
-    Buffer.from(run.replace(/%/g, ''), 'hex').toString('utf8'),
-  );
+  return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+    // ASCII, the common case, without a Buffer for every run.
+    let ascii = '';
+    for (let k = 0; k < run.length; k += 3) {
+      const byte = Number.parseInt(run.slice(k + 1, k + 3), 16);
+      if (byte > 0x7f) return Buffer.from(run.replace(/%/g, ''), 'hex').toString('utf8');
+      ascii += String.fromCharCode(byte);
+    }
+    return ascii;
+  });
 }
 
 /** One pass over every JSON escape, so `\\"` is a backslash followed by a quote, not an escaped quote. */
@@ -95,51 +112,72 @@ function unescapeJson(s: string): string {
  * by level (JSON carried in a JSON string is escaped twice), each level percent-decoded repeatedly (double encoding),
  * with and without "+" as a space. Each spelling is checked as soon as it is made, and only the ones that can differ
  * are made: most strings of a large body cost one lowercase and a few `includes`.
+ *
+ * Decoding replaces an escape of two or more characters with one character, whose lowercase is at most two (U+0130
+ * is the only character that grows), so no decoding makes a lowercased spelling longer. Once a spelling is shorter
+ * than the shortest needle, nothing decoded from it can hold one.
  */
-function contains(m: Matcher, s: string): boolean {
-  // Decoding never lengthens a string and lowercasing at most doubles it (U+0130 is the only character that grows),
-  // so a string under half the shortest needle cannot hold one.
+function contains(m: Matcher, s: string, rounds = DECODE_ROUNDS): boolean {
   if (2 * s.length < m.shortest) return false;
-  const holds = (spelling: string): boolean => {
-    const lower = spelling.toLowerCase();
-    return m.needles.some((n) => lower.includes(n));
+  /** -1 when the spelling holds a needle, otherwise the length of its lowercase. */
+  const needles = m.spaced ?? m.needles;
+  const check = (spelling: string): number => {
+    const lower = m.spaced ? spelling.toLowerCase().replace(/\+/g, ' ') : spelling.toLowerCase();
+    return needles.some((n) => lower.includes(n)) ? -1 : lower.length;
   };
-  if (holds(s)) return true;
-  if (!/[%\\+]/.test(s)) return false;
+  const first = check(s);
+  if (first < 0) return true;
+  if (first < m.shortest || !/[%\\+]/.test(s)) return false;
   let level = s;
+  let levelLength = first;
   for (let round = 0; ; round += 1) {
-    // "+" as a space matters only to a needle with a space; elsewhere the two spellings match alike.
-    const starts = m.space && level.includes('+') ? [level, level.replace(/\+/g, ' ')] : [level];
-    for (const start of starts) {
-      let current = start;
-      if (current !== s && holds(current)) return true;
-      for (let i = 0; i < DECODE_ROUNDS && PERCENT_ESCAPE.test(current); i += 1) {
-        current = percentDecode(current);
-        if (holds(current)) return true;
-      }
+    let current = level;
+    let length = levelLength;
+    for (let i = 0; i < DECODE_ROUNDS && length >= m.shortest && PERCENT_ESCAPE.test(current); i += 1) {
+      current = percentDecode(current);
+      length = check(current);
+      if (length < 0) return true;
     }
-    if (round === DECODE_ROUNDS || !level.includes('\\')) return false;
+    if (round === rounds || !level.includes('\\')) return false;
     const next = unescapeJson(level);
     if (next === level) return false;
     level = next;
+    levelLength = check(level);
+    if (levelLength < 0) return true;
+    if (levelLength < m.shortest) return false;
   }
 }
 
 /**
- * Whether a JSON number spells a value: its source text, or the digits of the number it stands for (any exponent
- * applied, leading and trailing zeros dropped), so `1.2345678901e10` is caught as `12345678901`. Trailing zeros
- * are put back only as many as a needle could use.
+ * Whether a JSON number spells a value. Beside its source text, the number written two other ways: as JavaScript
+ * prints it (a signed or decimal value, `-1.23456789e9` as `-1234567890`), and, when it is an integer, as its exact
+ * digits past the 17 a double keeps (`1.2345678901e10` as `12345678901`). A number that is not an integer only
+ * shares digits with a digits-only value and is left alone. Trailing zeros are put back only as many as a needle
+ * could use.
  */
 function numberContains(m: Matcher, source: string, int: string, frac: string, exp: string): boolean {
   if (contains(m, source)) return true;
   if (frac === '' && exp === '') return false;
+  if (contains(m, String(Number(source)))) return true;
   const digits = int + frac;
-  const lead = digits.length - digits.replace(/^0+/, '').length;
-  const significant = digits.slice(lead).replace(/0+$/, '');
-  if (significant === '') return false;
-  const point = int.length - lead + (exp === '' ? 0 : Number(exp));
-  const zeros = Math.min(Math.max(point - significant.length, 0), m.longest);
-  return contains(m, significant + '0'.repeat(zeros));
+  // Loops, not /0+$/: that is retried from every zero of an inner run, quadratic in a long number.
+  let first = 0;
+  while (first < digits.length && digits.charCodeAt(first) === 0x30) first += 1;
+  let end = digits.length;
+  while (end > first && digits.charCodeAt(end - 1) === 0x30) end -= 1;
+  if (first === end) return false;
+  const significant = digits.slice(first, end);
+  const point = int.length - first + (exp === '' ? 0 : Number(exp));
+  if (point < significant.length) return false;
+  return contains(m, significant + '0'.repeat(Math.min(point - significant.length, m.longest)));
+}
+
+/** A number as JavaScript prints it (or any other text), checked as a JSON number is. */
+function printedNumberContains(m: Matcher, printed: string): boolean {
+  const parts = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(printed);
+  return parts
+    ? numberContains(m, printed, parts[1] ?? '', parts[2] ?? '', parts[3] ?? '')
+    : contains(m, printed);
 }
 
 /** A JSON number; the groups are the integer digits, the fraction digits and the exponent. */
@@ -149,8 +187,9 @@ const Expect = { Value: 0, Key: 1, Next: 2 } as const;
 
 /**
  * JSON text with every key, string and number that carries a value rewritten in place and everything else byte for
- * byte; the same text when nothing does; null when the text is not JSON. One pass with its own stack: no parse
- * tree, no recursion, so neither size nor depth reaches the call stack.
+ * byte; the same text when nothing does; null when the text is not JSON. A leading byte order mark is skipped and
+ * kept, as `Response.json()` skips it. One pass with its own stack of one byte per open container: no parse tree, no
+ * recursion, so neither size nor depth reaches the call stack.
  */
 function redactJsonText(m: Matcher, text: string): string | null {
   const parts: string[] = [];
@@ -159,10 +198,11 @@ function redactJsonText(m: Matcher, text: string): string | null {
     parts.push(text.slice(copied, start), by);
     copied = end;
   };
-  /** The containers still open: true for an object, false for an array. */
-  const open: boolean[] = [];
+  /** The containers still open, 1 for an object and 0 for an array; grown by doubling. */
+  let open = new Uint8Array(64);
+  let depth = 0;
   const n = text.length;
-  let i = 0;
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   /** Reads the string at `i` and redacts it; false when it is not a valid JSON string. */
   const string = (): boolean => {
@@ -199,8 +239,18 @@ function redactJsonText(m: Matcher, text: string): string | null {
       }
     }
     i = j + 1;
-    const value = escaped ? (JSON.parse(text.slice(start, i)) as string) : text.slice(start + 1, j);
-    if (contains(m, value)) replace(start, i, JSON.stringify(scrub(m, value)));
+    const raw = text.slice(start + 1, j);
+    if (!escaped) {
+      if (contains(m, raw)) replace(start, i, JSON.stringify(scrub(m, raw)));
+      return true;
+    }
+    // The raw text undoes its JSON escapes into the value on its first level, so one check with one more round covers
+    // both. Only the raw text shows a value the server wrote into the string without escaping it (one with a
+    // backslash, say): then the whole string goes, so no stray backslash is left to break the JSON.
+    if (contains(m, raw, DECODE_ROUNDS + 1)) {
+      const value = JSON.parse(text.slice(start, i)) as string;
+      replace(start, i, JSON.stringify(contains(m, value) ? scrub(m, value) : REDACTED));
+    }
     return true;
   };
 
@@ -223,16 +273,15 @@ function redactJsonText(m: Matcher, text: string): string | null {
       continue;
     }
     if (expect === Expect.Next) {
-      if (open.length === 0)
-        return i < n ? null : parts.length === 0 ? text : parts.join('') + text.slice(copied);
-      const inObject = open[open.length - 1];
+      if (depth === 0) return i < n ? null : parts.length === 0 ? text : parts.join('') + text.slice(copied);
+      const inObject = open[depth - 1] === 1;
       const c = text.charCodeAt(i);
       if (c === 0x2c) {
         i += 1;
         expect = inObject ? Expect.Key : Expect.Value;
       } else if (c === (inObject ? 0x7d : 0x5d)) {
         i += 1;
-        open.pop();
+        depth -= 1;
       } else {
         return null;
       }
@@ -246,7 +295,13 @@ function redactJsonText(m: Matcher, text: string): string | null {
         i += 1;
         expect = Expect.Next;
       } else {
-        open.push(c === 0x7b);
+        if (depth === open.length) {
+          const grown = new Uint8Array(open.length * 2);
+          grown.set(open);
+          open = grown;
+        }
+        open[depth] = c === 0x7b ? 1 : 0;
+        depth += 1;
         expect = c === 0x7b ? Expect.Key : Expect.Value;
       }
       continue;
@@ -274,13 +329,15 @@ function redactJsonText(m: Matcher, text: string): string | null {
 }
 
 /**
- * Parsed JSON (or any value) with keys and strings scrubbed and numbers that spell a value replaced. Walked with
- * its own stack, so depth never reaches the call stack; a value that contains itself is refused with a TypeError.
+ * Parsed JSON (or any value) with keys and strings scrubbed and numbers that spell a value replaced, as the JSON text
+ * pass does. Walked with its own stack, so depth never reaches the call stack; a value that contains itself is refused
+ * with a TypeError; the holes of a sparse array stay holes.
  */
 function redactValue(m: Matcher, root: unknown): unknown {
   const leaf = (v: unknown): unknown => {
     if (typeof v === 'string') return scrub(m, v);
-    if (typeof v === 'number' || typeof v === 'bigint') return contains(m, String(v)) ? REDACTED : v;
+    if (typeof v === 'number' || typeof v === 'bigint')
+      return printedNumberContains(m, String(v)) ? REDACTED : v;
     return v;
   };
   if (root === null || typeof root !== 'object') return leaf(root);
@@ -290,22 +347,33 @@ function redactValue(m: Matcher, root: unknown): unknown {
     keys: string[] | null;
     values: unknown[];
     out: unknown[];
+    /** The index of the next value to walk; the one before it is the one being walked. */
+    next: number;
   }
   const inProgress = new Set<object>();
   const enter = (node: object): Frame => {
     if (inProgress.has(node)) throw new TypeError('redactEchoJson: the value contains itself');
     inProgress.add(node);
-    if (Array.isArray(node)) return { node, keys: null, values: [...node], out: [] };
+    if (Array.isArray(node)) return { node, keys: null, values: node, out: new Array(node.length), next: 0 };
     const entries = Object.entries(node);
-    return { node, keys: entries.map(([k]) => scrub(m, k)), values: entries.map(([, v]) => v), out: [] };
+    return {
+      node,
+      keys: entries.map(([k]) => scrub(m, k)),
+      values: entries.map(([, v]) => v),
+      out: new Array(entries.length),
+      next: 0,
+    };
   };
   const stack = [enter(root)];
   for (;;) {
     const top = stack[stack.length - 1] as Frame;
-    if (top.out.length < top.values.length) {
-      const v = top.values[top.out.length];
+    if (top.next < top.values.length) {
+      const index = top.next;
+      top.next += 1;
+      if (top.keys === null && !(index in top.values)) continue;
+      const v = top.values[index];
       if (v !== null && typeof v === 'object') stack.push(enter(v));
-      else top.out.push(leaf(v));
+      else top.out[index] = leaf(v);
       continue;
     }
     inProgress.delete(top.node);
@@ -315,8 +383,41 @@ function redactValue(m: Matcher, root: unknown): unknown {
     const done = keys ? Object.fromEntries(keys.map((k, i) => [k, out[i]])) : out;
     const parent = stack[stack.length - 1];
     if (!parent) return done;
-    parent.out.push(done);
+    parent.out[parent.next - 1] = done;
   }
+}
+
+/**
+ * `s` with every plain spelling replaced, leftmost first and the longest one at a place, as one alternation of them
+ * would; found with `indexOf` on a lowercase copy, so a long value cannot make the search backtrack. A string that
+ * changes length when lowercased (U+0130) is replaced whole: its positions would not line up.
+ */
+function replaceForms(forms: readonly string[], s: string): string {
+  const lower = s.toLowerCase();
+  if (lower.length !== s.length) return REDACTED;
+  const found = forms.map((f) => lower.indexOf(f));
+  const parts: string[] = [];
+  let pos = 0;
+  for (;;) {
+    let at = -1;
+    let length = 0;
+    for (let k = 0; k < forms.length; k += 1) {
+      const form = forms[k] as string;
+      let index = found[k] as number;
+      if (index !== -1 && index < pos) {
+        index = lower.indexOf(form, pos);
+        found[k] = index;
+      }
+      if (index !== -1 && (at === -1 || index < at)) {
+        at = index;
+        length = form.length;
+      }
+    }
+    if (at === -1) break;
+    parts.push(s.slice(pos, at), REDACTED);
+    pos = at + length;
+  }
+  return parts.length === 0 ? s : parts.join('') + s.slice(pos);
 }
 
 /**
@@ -325,8 +426,8 @@ function redactValue(m: Matcher, root: unknown): unknown {
  */
 function scrub(m: Matcher, s: string): string {
   if (!contains(m, s)) return s;
-  const partial = s.replace(m.spans, REDACTED);
-  return contains(m, partial) ? REDACTED : partial;
+  const partial = replaceForms(m.forms, s);
+  return partial === REDACTED || contains(m, partial) ? REDACTED : partial;
 }
 
 /**
@@ -344,9 +445,20 @@ export interface EchoRedactor {
    * (or no value was given); null when the text is not JSON.
    */
   jsonText(text: string): string | null;
+  /**
+   * Whether a needle shows in the text as it is, without decoding: what the JSON text pass leaves behind can only be a
+   * value spelled with the JSON structure (across tokens), since every decoded spelling sits inside one token.
+   */
+  literal(text: string): boolean;
 }
 
-const NO_VALUES: EchoRedactor = { contains: () => false, text: (t) => t, json: (v) => v, jsonText: (t) => t };
+const NO_VALUES: EchoRedactor = {
+  contains: () => false,
+  text: (t) => t,
+  json: (v) => v,
+  jsonText: (t) => t,
+  literal: () => false,
+};
 
 export function echoRedactor(values: readonly string[]): EchoRedactor {
   const usable = values.filter((v) => v.length > 0);
@@ -357,6 +469,10 @@ export function echoRedactor(values: readonly string[]): EchoRedactor {
     text: (t) => scrub(m, t),
     json: (v) => redactValue(m, v),
     jsonText: (t) => redactJsonText(m, t),
+    literal: (t) => {
+      const lower = t.toLowerCase();
+      return m.needles.some((n) => lower.includes(n));
+    },
   };
 }
 
