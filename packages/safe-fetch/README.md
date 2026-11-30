@@ -196,8 +196,15 @@ const sdkFetch = createSafeFetch({
 ### What is redacted
 
 The values a request sent are redacted from the response (headers, status text and body) in the spellings a server
-is likely to echo them: as they are, URL-encoded, JSON-escaped and as base64. A partial echo and any other
-transformation (a hash, hex, a value split across fields) is not caught. The companion package
+is likely to echo them: as they are, URL-encoded, JSON-escaped (also JSON inside a JSON string) and as base64. A
+partial echo and any other transformation (a hash, hex, a value split across fields) is not caught.
+
+A body that is valid JSON, whatever its `content-type` says, is redacted token by token: only a key, a string or a
+number that carries a value is replaced (a number with `"[REDACTED]"`), everything else stays byte for byte, and the
+body stays valid JSON. A digits-only value is also caught as a number in another spelling, such as `1.2345678901e10`.
+This runs in one pass without building the parsed tree, so its cost grows with the size of the body only; to bound it
+further, lower `maxBytes`. Any other body gets plain-text redaction; a body with nothing echoed goes out as it
+arrived. The companion package
 [`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers that read encrypted secrets bound to their target.
 
 ## Checking a URL before saving it

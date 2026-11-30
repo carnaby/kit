@@ -128,4 +128,128 @@ describe('echo redaction', () => {
     expect(redactHeaders(headers, echoRedactor([])).get('x-echo')).toBe(`token=${VALUE}`);
     expect(redactHeaders(headers, echoRedactor([''])).get('content-type')).toBe('text/plain');
   });
+
+  it('catches a value JSON-escaped more than once in text', () => {
+    const value = 'nested/tok+en=1';
+    const once = JSON.stringify({ k: value }).replace('/', '\\/');
+    const thrice = JSON.stringify(JSON.stringify(once));
+    expect(redactEcho(`body ${thrice}`, [value])).toBe(R);
+    expect(redactEcho(`body ${JSON.stringify(once.replace('+', '\\u002b'))}`, [value])).toBe(R);
+  });
+});
+
+describe('redactEchoJson on any value', () => {
+  it('walks a value nested far deeper than the call stack reaches', () => {
+    const depth = 100_000;
+    let value: unknown = 'deep-token-123';
+    for (let i = 0; i < depth; i += 1) value = i % 2 ? [value] : { k: value };
+    let out = redactEchoJson(value, ['deep-token-123']);
+    for (let i = depth - 1; i >= 0; i -= 1) out = i % 2 ? (out as unknown[])[0] : (out as { k: unknown }).k;
+    expect(out).toBe(R);
+  });
+
+  it('keeps a "__proto__" key as an own property and redacts below it', () => {
+    const out = redactEchoJson(JSON.parse('{"__proto__":{"x":"proto-token-1"},"y":1}'), ['proto-token-1']);
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(JSON.stringify(out)).toBe(`{"__proto__":{"x":"${R}"},"y":1}`);
+  });
+
+  it('refuses a value with a cycle and walks a shared one each time it appears', () => {
+    const cyclic: Record<string, unknown> = { a: 'cycle-token-1' };
+    cyclic.self = cyclic;
+    expect(() => redactEchoJson(cyclic, ['cycle-token-1'])).toThrow(TypeError);
+    const shared = { s: 'cycle-token-1' };
+    expect(redactEchoJson({ x: shared, y: [shared] }, ['cycle-token-1'])).toEqual({
+      x: { s: R },
+      y: [{ s: R }],
+    });
+  });
+});
+
+describe('redaction of JSON text', () => {
+  /** A seeded generator, so a failure repeats. */
+  function random(seed: number): () => number {
+    let a = seed;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const isJson = (text: string): boolean => {
+    try {
+      JSON.parse(text);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it('accepts exactly what JSON.parse accepts and redacts as the parsed walk does', () => {
+    const next = random(20261130);
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T;
+    const spellings = [
+      VALUE,
+      `x ${VALUE} y`,
+      encodeURIComponent(VALUE),
+      JSON.stringify({ k: VALUE }),
+      Buffer.from(`u:${VALUE}`).toString('base64'),
+      'plain',
+      '',
+      'İ\u0000"\\',
+    ];
+    // biome-ignore format: a table of fragments reads better on a few lines
+    const pieces = [
+      '{', '}', '[', ']', ',', ':', ' ', '\n', '\t', '\r', '\u000b', ' ', '"', '\\', '\\u00', '41', '\\x',
+      'a', '0', '1', '-', '+', '.', 'e', 'E', 'true', 'false', 'null', 'tru', 'nul', '01', '1.', '.5', '-0', '1e',
+      '"ok"', '"\u0001"', '"\\/"', `"${VALUE}"`, JSON.stringify(JSON.stringify(VALUE)), '﻿', '\ud800',
+    ];
+    const value = (depth: number): unknown => {
+      const kind = Math.floor(next() * (depth > 4 ? 4 : 7));
+      if (kind === 0) return pick(spellings);
+      if (kind === 1) return pick([0, -1, 1.5, 1e21, 1234567890123456, -0.000001]);
+      if (kind === 2) return pick([true, false, null]);
+      if (kind === 3) return pick(spellings).slice(0, Math.floor(next() * 8));
+      if (kind === 4) return Array.from({ length: Math.floor(next() * 4) }, () => value(depth + 1));
+      return Object.fromEntries(
+        Array.from({ length: Math.floor(next() * 4) }, () => [pick(spellings), value(depth + 1)]),
+      );
+    };
+    const redactor = echoRedactor([VALUE]);
+    let valid = 0;
+    for (let round = 0; round < 6000; round += 1) {
+      const text =
+        round % 2
+          ? Array.from({ length: 1 + Math.floor(next() * 12) }, () => pick(pieces)).join('')
+          : JSON.stringify(value(0), null, pick([0, 1, '\t']));
+      const out = redactor.jsonText(text);
+      expect(out !== null, text).toBe(isJson(text));
+      if (out === null) continue;
+      valid += 1;
+      expect(JSON.parse(out), text).toEqual(redactor.json(JSON.parse(text)));
+      if (!redactor.contains(text)) expect(out, text).toBe(text);
+    }
+    expect(valid).toBeGreaterThan(3000);
+  });
+
+  it('agrees with JSON.parse on the edges of the grammar', () => {
+    const redactor = echoRedactor([VALUE]);
+    // biome-ignore format: a table of fragments reads better on a few lines
+    const edges = [
+      '', ' ', '﻿[]', '[1,]', '[,1]', '[1,,2]', '{,}', '{"a":1,}', '{"a"}', '{"a":}', '{"a" 1}', '{1:2}',
+      "{'a':1}", '[1 2]', '[]]', '{}}', '[', ']', '{', '"', '""""', '"a"b', 'truefalse', 'tru', 'nulls', 'True',
+      '-', '--1', '+1', '-01', '01', '00', '1.', '.5', '1.e5', '1e', '1e+', '1E5', '-0.0e-0', '0x10', 'Infinity',
+      'NaN', '1\u000b', ' 1', '"\\x"', '"\\u12"', '"\\u12G4"', '"\\U0041"', '"\u0000"', '"\u001f"', '"\u007f"',
+      '"\ud800"', '"\\ud800"', '"\\', '"abc', '[1]x', ' [ 1 , { "a" : [ ] } ] \n', '{"__proto__":1}', '[[[]]]',
+      `"${VALUE}"`, `{"${VALUE}":1}`, `[${JSON.stringify(VALUE)},]`,
+    ];
+    for (const text of edges) {
+      expect(redactor.jsonText(text) !== null, JSON.stringify(text)).toBe(isJson(text));
+    }
+  });
+
+  it('leaves text alone when no value was given', () => {
+    expect(echoRedactor([]).jsonText('not json')).toBe('not json');
+  });
 });

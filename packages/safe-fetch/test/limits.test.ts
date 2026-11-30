@@ -1034,3 +1034,131 @@ describe('fetching from a listed address for real', () => {
     ).rejects.toMatchObject({ code: 'plain_http_not_allowed' });
   });
 });
+
+describe('echo redaction of JSON bodies', () => {
+  const NUMERIC = '12345678901';
+  const TOKEN = 'sk_live_ab/c+d=Zz09';
+
+  /** A JSON array just under 5 MB of `unit`, with `echo` as its last element. */
+  function fiveMb(unit: string, echo: string): string {
+    const count = Math.floor((5 * 1024 * 1024 - 200) / (unit.length + 1));
+    return `[${`${unit},`.repeat(count)}${echo}]`;
+  }
+
+  /** Answers `bodies[path]` with the status and content type from `?status=` and `?type=` (200, JSON). */
+  async function bodyServer(bodies: Record<string, string>): Promise<TestServer> {
+    return startServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://x');
+      res.writeHead(Number(url.searchParams.get('status') ?? 200), {
+        'content-type': url.searchParams.get('type') ?? 'application/json',
+      });
+      res.end(bodies[url.pathname] ?? '');
+    });
+  }
+
+  async function fetchText(
+    url: string,
+    value: string,
+    limits: 'strict' | 'streaming' = 'strict',
+  ): Promise<string> {
+    const res = await safeFetch(url, undefined, {
+      privateHosts: LOCAL,
+      credentials: [boundCredential(new URL(url).origin, value)],
+      limits,
+    });
+    return res.text();
+  }
+
+  it('redacts an echo in a 5 MB JSON body in about the time the body takes without one', async () => {
+    const bodies: Record<string, string> = {
+      '/numbers': fiveMb('1234', `"${NUMERIC}"`),
+      '/arrays': fiveMb('[]', `"${NUMERIC}"`),
+      '/percent': fiveMb('"a%b"', `"${NUMERIC}"`),
+      '/objects': fiveMb('{"a":1}', `"${NUMERIC}"`),
+    };
+    const server = await bodyServer(bodies);
+    for (const path of Object.keys(bodies)) {
+      const plainStart = performance.now();
+      await (await safeFetch(`${server.origin}${path}`, undefined, { privateHosts: LOCAL })).text();
+      const plainMs = performance.now() - plainStart;
+      const echoStart = performance.now();
+      const text = await fetchText(`${server.origin}${path}`, NUMERIC);
+      const echoMs = performance.now() - echoStart;
+      expect(text.endsWith(`,"${R}"]`), path).toBe(true);
+      expect(text.includes(NUMERIC), path).toBe(false);
+      // 0.1.0 took 0.7 to 1.5 s here: a reviver, a rebuilt tree and a re-serialisation on the main thread.
+      expect(
+        echoMs,
+        `${path}: ${echoMs.toFixed(0)} ms, without an echo ${plainMs.toFixed(0)} ms`,
+      ).toBeLessThan(3 * plainMs + 250);
+    }
+  }, 30_000);
+
+  it('redacts a number echoed a million levels deep and keeps the body valid JSON', async () => {
+    const depth = 1_000_000;
+    const server = await bodyServer({ '/deep': `${'['.repeat(depth)}${NUMERIC}${']'.repeat(depth)}` });
+    const text = await fetchText(`${server.origin}/deep`, NUMERIC);
+    expect(text === `${'['.repeat(depth)}"${R}"${']'.repeat(depth)}`).toBe(true);
+  }, 30_000);
+
+  it('redacts an echo inside JSON that a JSON string carries, in strict and error bodies', async () => {
+    const authorization = JSON.stringify({ authorization: `Bearer ${TOKEN}` });
+    const bodies: Record<string, string> = {
+      // PHP json_encode of a structure that holds json_encode output: "/" escaped on both levels.
+      '/php': JSON.stringify([{ id: 1, request: authorization.replace('/', '\\/') }]).replaceAll('/', '\\/'),
+      // .NET, Gson and Go escape "+", "=" and friends as \u00XX.
+      '/unicode': JSON.stringify([
+        { id: 1, request: authorization.replace('+', '\\u002b').replace('=', '\\u003d') },
+      ]),
+      // Three levels deep, "/" escaped on the innermost one: the token is escaped three times over on the wire.
+      '/triple': JSON.stringify([
+        { id: 1, request: JSON.stringify({ inner: authorization.replace('/', '\\/') }) },
+      ]),
+    };
+    const server = await bodyServer(bodies);
+    for (const path of Object.keys(bodies)) {
+      for (const [limits, query] of [
+        ['strict', ''],
+        ['strict', '?status=400'],
+        ['streaming', '?status=500'],
+      ] as const) {
+        const label = `${path}${query} ${limits}`;
+        const text = await fetchText(`${server.origin}${path}${query}`, TOKEN, limits);
+        expect(text, label).not.toContain('sk_live');
+        expect(JSON.parse(text), label).toEqual([{ id: 1, request: R }]);
+      }
+    }
+  });
+
+  it('redacts a digits-only value echoed as a JSON number in another spelling', async () => {
+    const server = await bodyServer({ '/n': '{"a":1.2345678901e10,"b":1234567890.1E+1,"keep":7}' });
+    expect(JSON.parse(await fetchText(`${server.origin}/n`, NUMERIC))).toEqual({ a: R, b: R, keep: 7 });
+  });
+
+  it('keeps a JSON body valid JSON whatever its content type says', async () => {
+    const long = '12345678901234567890';
+    const basic = Buffer.from(`user:${TOKEN}`).toString('base64');
+    const server = await bodyServer({
+      '/number': `{"n":${long},"keep":"ok"}`,
+      '/basic': `{"auth":"Basic ${basic}","keep":"ok"}`,
+    });
+    for (const type of ['application/JSON', 'Application/Problem+Json', 'text/plain']) {
+      const query = `?type=${encodeURIComponent(type)}`;
+      expect(JSON.parse(await fetchText(`${server.origin}/number${query}`, long)), type).toEqual({
+        n: R,
+        keep: 'ok',
+      });
+      expect(JSON.parse(await fetchText(`${server.origin}/basic${query}`, TOKEN)), type).toEqual({
+        auth: R,
+        keep: 'ok',
+      });
+    }
+  });
+
+  it('rewrites only the tokens that carry an echo and keeps the rest byte for byte', async () => {
+    const body = (echo: string, key: string) =>
+      `{ "echo": ${echo}, "id": 12345678901234567890123, "price": 1.50,\n  "dup": 1, "dup": 2, ${key}: [] }`;
+    const server = await bodyServer({ '/x': body(JSON.stringify(`token ${TOKEN}`), `"${TOKEN}"`) });
+    expect(await fetchText(`${server.origin}/x`, TOKEN)).toBe(body(`"token ${R}"`, `"${R}"`));
+  });
+});
