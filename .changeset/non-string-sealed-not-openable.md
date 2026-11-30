@@ -2,6 +2,9 @@
 "@carnaby/vault": patch
 ---
 
-A sealed value that is not a string (a BLOB read back from a non-STRICT SQLite TEXT column, a `null`) is not
-openable: the resolver throws `SecretUnreadableError`, `rekeyRows` reports the row as `not_openable` and goes on, and
-`isV2Sealed` returns `false`, instead of a raw `TypeError`.
+A row the store hands back in another shape than `SecretRow` promises is unreadable instead of throwing a raw
+`TypeError` or being refused as another target: a `sealed` that is not a string (a BLOB read back from a non-STRICT
+SQLite TEXT column, a `null`), or a `binding` that is `null`, has an unknown `kind` or `placement`, or a field of the
+wrong type. The resolver throws `SecretUnreadableError` before it checks the target, so such a row is never audited as
+a denied use; `rekeyRows` reports a `sealed` that is not a string as `not_openable` and goes on; `isV2Sealed` returns
+`false` for anything but a string.

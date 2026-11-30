@@ -11,6 +11,29 @@ import {
 } from './errors.ts';
 import { rememberSecretValue } from './redaction.ts';
 
+/**
+ * Whether a binding read back from a store has the shape its type promises. A store can hand back a null, a BLOB or
+ * a number from a loose column at run time; such a row is damaged, not a request for another target.
+ */
+function soundBinding(binding: unknown): binding is SecretBinding {
+  if (binding === null || typeof binding !== 'object') {
+    return false;
+  }
+  const b = binding as Record<string, unknown>;
+  if (b.kind === 'http') {
+    return (
+      typeof b.origin === 'string' &&
+      typeof b.pathPrefix === 'string' &&
+      (b.placement === 'bearer' || b.placement === 'header' || b.placement === 'query') &&
+      (b.paramName === null || b.paramName === undefined || typeof b.paramName === 'string')
+    );
+  }
+  if (b.kind === 'smtp') {
+    return typeof b.host === 'string' && Number.isInteger(b.port) && typeof b.user === 'string';
+  }
+  return false;
+}
+
 /** One stored secret: metadata, binding and the sealed value, as one read of the application's table. */
 export interface SecretRow {
   id: string;
@@ -169,6 +192,9 @@ export class SecretResolver<U> {
     const row = await this.#store.get(ref);
     if (!row) {
       throw new SecretNotFoundError(ref);
+    }
+    if (!soundBinding(row.binding)) {
+      throw new SecretUnreadableError(ref);
     }
     return { row, keyring };
   }

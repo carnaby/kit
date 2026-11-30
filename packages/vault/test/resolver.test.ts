@@ -209,6 +209,46 @@ describe('SecretResolver', () => {
         String(sealed),
       ).rejects.toBeInstanceOf(SecretUnreadableError);
     }
+    // A binding a store hands back in another shape (a null, a BLOB or a number from a loose column) is damaged too:
+    // unreadable, not a refusal of the target, and never audited as a denied use.
+    const blob = (s: string) => new TextEncoder().encode(s);
+    const damaged: unknown[] = [
+      null,
+      'http',
+      { ...MONITOR, kind: 'ftp' },
+      { ...MONITOR, origin: blob(MONITOR.origin) },
+      { ...MONITOR, pathPrefix: blob('/') },
+      { ...MONITOR, placement: 'cookie' },
+      { ...MONITOR, placement: 'query', paramName: 42 },
+      { ...MAIL, host: blob(MAIL.host) },
+      { ...MAIL, port: '587' },
+      { ...MAIL, user: null },
+    ];
+    for (const binding of damaged) {
+      const label = JSON.stringify(binding);
+      const odd = { ...row, binding: binding as SecretRow['binding'] };
+      const oddAudit = memoryAudit();
+      const oddResolver = new SecretResolver({ store: memoryStore([odd]), keyring, aadFor, audit: oddAudit });
+      const smtp = { host: MAIL.host, port: MAIL.port, user: MAIL.user };
+      for (const call of [
+        () => oddResolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
+        () => oddResolver.checkHttpUse('monitor-token', 'https://status.example/x', USE, {}),
+        () => oddResolver.resolveForSmtp('monitor-token', smtp, USE),
+      ]) {
+        await expect(call(), label).rejects.toBeInstanceOf(SecretUnreadableError);
+      }
+      expect(oddAudit.denied, label).toEqual([]);
+    }
+    // A sound binding without a parameter name (bearer, undefined rather than null) still resolves.
+    const loose = { ...row, binding: { ...MONITOR, placement: 'bearer', paramName: undefined } };
+    const looseResolver = new SecretResolver({
+      store: memoryStore([loose as unknown as SecretRow]),
+      keyring,
+      aadFor: () => aadFor(row),
+    });
+    await expect(
+      looseResolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
+    ).resolves.toMatchObject({ placement: 'bearer', value: 'resolver-value-001' });
     const disabled = new SecretResolver({
       store: { ...memoryStore([row]), enabled: false },
       keyring,
