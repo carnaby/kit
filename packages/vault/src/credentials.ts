@@ -8,7 +8,8 @@ import type { SecretResolver } from './resolver.ts';
 
 /**
  * A vault secret for `safeFetch`: resolved and checked against its binding on every hop, never cached. A refused
- * target is redacted with the hop's redactor only (nothing without a hop).
+ * target is redacted with the hop's redactor only (nothing without a hop). A wrapper given as `resolver` must pass the
+ * fourth argument (`options`, with that redactor) on: TypeScript accepts one that drops it, and nothing fails then.
  */
 export function vaultHttpCredential<U>(options: {
   resolver: Pick<SecretResolver<U>, 'resolveForHttp'>;
@@ -22,12 +23,14 @@ export function vaultHttpCredential<U>(options: {
 /**
  * A value that lives outside the vault (an environment variable, a legacy settings column) sent only inside
  * `binding`: checked on every hop like a vault secret, so a redirect never carries it to another target. Once it
- * matched, it joins the process redaction set like a decrypted value.
+ * matched, it joins the process redaction set like a decrypted value, unless `rememberValue` is false.
  */
 export function staticHttpCredential(options: {
   ref: string;
   value: string;
   binding: HttpSecretBinding;
+  /** Add the value to the process redaction set once it matched; default true (see `rememberValues` of the resolver). */
+  rememberValue?: boolean;
 }): CredentialProvider {
   return async (url, hop) => {
     if (!httpBindingMatches(options.binding, url.href).ok) {
@@ -40,7 +43,9 @@ export function staticHttpCredential(options: {
         describeSecretBinding(options.binding),
       );
     }
-    rememberSecretValue(options.value);
+    if (options.rememberValue !== false) {
+      rememberSecretValue(options.value);
+    }
     return {
       placement: options.binding.placement,
       paramName: options.binding.paramName,
@@ -52,7 +57,8 @@ export function staticHttpCredential(options: {
 /**
  * For clients that attach the credential themselves (an LLM SDK): checks the binding on every hop. The key the client
  * attaches is unknown to the hop's redactor unless the caller names it in `SafeFetchOptions.redactValues`;
- * `vaultSdkCredential` returns this guard together with that list.
+ * `vaultSdkCredential` returns this guard together with that list. A wrapper given as `resolver` must pass the fourth
+ * argument of `checkHttpUse` (`options`) on.
  */
 export function vaultBindingGuard<U>(options: {
   resolver: Pick<SecretResolver<U>, 'checkHttpUse'>;

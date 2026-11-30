@@ -185,6 +185,18 @@ describe('vault credential providers', () => {
     expect(calls).toEqual(['llm-api-key https://api.example.com/v1/chat/completions llm hop:t']);
   });
 
+  it('sends a value from outside the vault without remembering it with rememberValue: false', async () => {
+    const provider = staticHttpCredential({
+      ref: 'legacy-token',
+      value: 'static-not-remembered-1',
+      binding: MONITOR,
+      rememberValue: false,
+    });
+    const sent = await provider(new URL('https://status.example/summary.json'), hopAt(0));
+    expect(sent?.value).toBe('static-not-remembered-1');
+    expect(getResolvedSecretValues()).not.toContain('static-not-remembered-1');
+  });
+
   it('sends a value from outside the vault only inside its binding and remembers it', async () => {
     const provider = staticHttpCredential({
       ref: 'legacy-token',

@@ -430,6 +430,30 @@ describe('SecretResolver', () => {
     );
   });
 
+  it('keeps decrypted values out of the process set with rememberValues: false', async () => {
+    store.rows.set(
+      'not-remembered',
+      sealRow(keyring, { ref: 'not-remembered', binding: MONITOR, value: 'resolver-not-remembered-1' }),
+    );
+    const forgetful = new SecretResolver({ store, keyring, aadFor, audit, rememberValues: false });
+    const resolved = await forgetful.resolveForHttp('not-remembered', 'https://status.example/x', USE);
+    expect(resolved.value).toBe('resolver-not-remembered-1');
+    expect(store.uses.map((u) => u.row.ref)).toEqual(['not-remembered']);
+    const smtpRow = sealRow(keyring, {
+      ref: 'smtp-not-remembered',
+      binding: { kind: 'smtp', host: 'mail.example', port: 587, user: 'robot' },
+      value: 'smtp-not-remembered-1',
+    });
+    store.rows.set('smtp-not-remembered', smtpRow);
+    await forgetful.resolveForSmtp(
+      'smtp-not-remembered',
+      { host: 'mail.example', port: 587, user: 'robot' },
+      USE,
+    );
+    expect(getResolvedSecretValues()).not.toContain('resolver-not-remembered-1');
+    expect(getResolvedSecretValues()).not.toContain('smtp-not-remembered-1');
+  });
+
   it('checks the binding before decrypting: a wrong target on an unreadable secret is a binding error', async () => {
     const otherKey = new SecretResolver({ store, keyring: newKeyring(), aadFor, audit });
     await expect(

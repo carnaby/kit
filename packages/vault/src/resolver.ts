@@ -46,6 +46,13 @@ export interface SecretResolverOptions<U> {
   /** The AAD the row was sealed with, usually `secretRowAad` with the application's label. */
   aadFor: (row: SecretRow) => string;
   audit?: AuditSink<U>;
+  /**
+   * Add every decrypted value to the process redaction set (`sanitize`, `getResolvedSecretValues`); default true.
+   * That set is never emptied, so with true every value this resolver ever opened, also of replaced and deleted
+   * secrets, stays in memory for the life of the process. Pass false when nothing reads the set, e.g. in a
+   * multi-user application that redacts per request only.
+   */
+  rememberValues?: boolean;
 }
 
 export interface SmtpTarget {
@@ -80,12 +87,14 @@ export class SecretResolver<U> {
   readonly #keyring: Keyring | null;
   readonly #aadFor: (row: SecretRow) => string;
   readonly #audit: AuditSink<U> | undefined;
+  readonly #rememberValues: boolean;
 
-  constructor({ store, keyring, aadFor, audit }: SecretResolverOptions<U>) {
+  constructor({ store, keyring, aadFor, audit, rememberValues = true }: SecretResolverOptions<U>) {
     this.#store = store;
     this.#keyring = keyring;
     this.#aadFor = aadFor;
     this.#audit = audit;
+    this.#rememberValues = rememberValues;
   }
 
   get enabled(): boolean {
@@ -169,7 +178,9 @@ export class SecretResolver<U> {
     if (value === null) {
       throw new SecretUnreadableError(ref);
     }
-    rememberSecretValue(value);
+    if (this.#rememberValues) {
+      rememberSecretValue(value);
+    }
     return value;
   }
 

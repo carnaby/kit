@@ -363,8 +363,8 @@ Related helpers:
   SDK, the binding guard, and `[value]` for `redactValues`, so an echo of the key is redacted from the response and
   from a redirect hop's error and audit. `redactValues` only redacts; the guard is what stops a redirect to another
   target.
-- `staticHttpCredential({ ref, value, binding })` binds a value that lives outside the vault (an environment variable)
-  the same way.
+- `staticHttpCredential({ ref, value, binding, rememberValue? })` binds a value that lives outside the vault (an
+  environment variable) the same way. `rememberValue: false` keeps the value out of the process redaction set.
 - `resolver.resolveForSmtp(ref, { host, port, user }, use)` returns an SMTP password for a matching server and user.
 - `resolver.getVersion(ref)` returns `{ id, revision, binding }` without decrypting.
 - `isSecretError(error)` recognises the four secret errors (`SECRET_NOT_FOUND`, `SECRET_UNREADABLE`,
@@ -398,6 +398,18 @@ so with them a value that an earlier hop sent and a redirect echoed into the nex
 the audit. On hop 0 it changes nothing: that URL is the one your code gave, and nothing has been sent yet. Call the
 resolver directly with `redact` only when you drive it yourself.
 
+**A wrapper must pass `options` on.** The helpers accept anything with a matching `resolveForHttp` or `checkHttpUse`
+(`Pick<SecretResolver<U>, …>`). TypeScript accepts a function with fewer parameters there, so a wrapper written as
+`resolveForHttp: (ref, url, use) => resolver.resolveForHttp(ref, url, use)` compiles, but drops the `{ redact }` the
+helper passes: a redirect target that echoes a value sent on an earlier hop then reaches the error and the audit
+unredacted, and nothing fails. Declare the fourth parameter and pass it through:
+
+```ts
+const wrapped: Pick<SecretResolver<Use>, 'resolveForHttp'> = {
+  resolveForHttp: (ref, url, use, options) => resolver.resolveForHttp(ref, url, use, options),
+};
+```
+
 The lists of codes of the binding module are exported as arrays: `BINDING_INPUT_ISSUES` (`SecretBindingInputError`
 codes), `SECRET_PARAM_ISSUES`, `SECRET_VALUE_ISSUES` and `HTTP_BINDING_MISMATCHES`, all also from
 `@carnaby/vault/binding`. `SECRET_ERROR_CODES` and `REKEY_UNREADABLE_REASONS` (see "Rotating the key") come from the
@@ -416,7 +428,9 @@ There are two kinds of redaction, for two audiences.
   is added to a process-wide set (values shorter than 4 characters are skipped). `sanitize(text)` replaces them in
   every spelling `safeFetch` knows. Use it on your own log lines only. **Never use `sanitize` on a text that a user of
   a multi-user application can see**: it is an oracle for the values of other users. `rememberSecretValue` and
-  `getResolvedSecretValues` belong to the same set. It is never emptied, also after a secret is replaced.
+  `getResolvedSecretValues` belong to the same set. It is never emptied, also after a secret is replaced or deleted,
+  so every value stays in memory for the life of the process. When nothing in your application reads the set, turn it
+  off: `new SecretResolver({ …, rememberValues: false })` and `staticHttpCredential({ …, rememberValue: false })`.
 
 In a response body, `safeFetch` rewrites JSON as JSON only when the `content-type` contains `json`; any other body is
 redacted as plain text.
