@@ -80,9 +80,11 @@ const tooLarge = (hop: number): SafeFetchError =>
   new SafeFetchError('too_large', 'Response is larger than the allowed limit', { hop, phase: 'response' });
 
 /**
- * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole: the
- * longest spelling the matcher decodes is 14 bytes per byte of the value (a byte percent-encoded four times over,
- * with each `%` written as a six-character JSON unicode escape), so 16 per byte covers every one of them.
+ * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole. 16 per
+ * byte of the value covers the spellings a server writes: the value as is, JSON-escaped (`\u00XX`, 6 bytes), URL-
+ * encoded up to four times over (9 bytes), and that with each `%` as `\u0025` (14 bytes). Longer spellings the
+ * matcher still decodes (every character of a quadruple percent-encoding as `\u00XX`, 54 bytes; JSON inside a JSON
+ * string) are caught whole, and only partly when the cut splits them.
  */
 const SLACK_PER_VALUE_BYTE = 16;
 
@@ -127,30 +129,21 @@ async function readCapped(
 }
 
 /**
- * JSON with every number whose source text spells a value replaced: a digits-only value longer than a double holds
- * (17 significant digits) would come out of `JSON.parse` rounded, and no longer match.
+ * A whole body with echoed values redacted; one with nothing echoed goes out byte for byte. A body that is JSON,
+ * whatever its content type says, keeps every token that carries no value as it is and stays valid JSON, unless an
+ * echo survives the token pass (a value that is itself JSON echoed as structure, or one spread over two tokens): then
+ * what the token pass produced gets plain-text redaction on top, so nothing it took out comes back, and redaction wins
+ * over validity.
  */
-function parseRedactingNumbers(text: string, redactor: EchoRedactor): unknown {
-  return JSON.parse(text, (_key, value: unknown, context?: { source?: string }) =>
-    typeof value === 'number' && context?.source !== undefined && redactor.contains(context.source)
-      ? REDACTED
-      : value,
-  );
-}
-
-/** A whole body with echoed values redacted; one with nothing echoed goes out byte for byte. */
-function redactedBody(bytes: Buffer, redactor: EchoRedactor, contentType: string): Buffer | string {
+function redactedBody(bytes: Buffer, redactor: EchoRedactor): Buffer | string {
   const text = bytes.toString('utf8');
-  // Nothing echoed: binary stays intact, JSON is not re-serialised.
-  if (!redactor.contains(text)) return bytes;
-  if (contentType.includes('json')) {
-    try {
-      return JSON.stringify(redactor.json(parseRedactingNumbers(text, redactor)));
-    } catch {
-      // Not valid JSON: plain-text redaction below.
-    }
+  const json = redactor.jsonText(text);
+  if (json !== null) {
+    if (!redactor.leftOver(json)) return json === text ? bytes : json;
+    return redactor.text(json, true);
   }
-  return redactor.text(text);
+  // Nothing echoed: binary stays intact.
+  return redactor.contains(text) ? redactor.text(text) : bytes;
 }
 
 /** `text` cut to at most `max` bytes, at a character boundary. */
@@ -182,11 +175,11 @@ async function truncatedErrorBody(
   limit: number,
   values: readonly string[],
   redactor: EchoRedactor,
-  context: { hop: number; contentType: string; deadline: AbortSignal | undefined },
+  context: { hop: number; deadline: AbortSignal | undefined },
 ): Promise<Buffer | string> {
   const slack = SLACK_PER_VALUE_BYTE * Math.max(0, ...values.map((v) => Buffer.byteLength(v, 'utf8')));
   const { bytes, cut } = await readCapped(body, limit + slack, false, context.hop, context.deadline);
-  if (bytes.length <= limit) return withinLimit(redactedBody(bytes, redactor, context.contentType), limit);
+  if (bytes.length <= limit) return withinLimit(redactedBody(bytes, redactor), limit);
   const text = bytes.toString('utf8');
   if (!redactor.contains(text)) return bytes.subarray(0, limit);
   const redacted = redactor.text(text);
@@ -246,7 +239,6 @@ export async function finalizeResponse(
       await body?.cancel().catch(() => undefined);
       return new Response(null, init);
     }
-    const contentType = response.headers.get('content-type') ?? '';
     if (!response.ok) {
       // Cut, never refused: no `content-length` check, and a lower `maxBytes` of the caller still holds.
       const limit = context.strict ? Math.min(context.maxBytes, ERROR_BODY_MAX_BYTES) : ERROR_BODY_MAX_BYTES;
@@ -254,7 +246,6 @@ export async function finalizeResponse(
       try {
         truncated = await truncatedErrorBody(body, limit, context.values, redactor, {
           hop: context.hop,
-          contentType,
           deadline:
             context.errorBodyTimeoutMs === undefined
               ? undefined
@@ -279,7 +270,7 @@ export async function finalizeResponse(
       throw tooLarge(context.hop);
     }
     const { bytes } = await readCapped(body, context.maxBytes, true, context.hop);
-    return new Response(redactedBody(bytes, redactor, contentType), init);
+    return new Response(redactedBody(bytes, redactor), init);
   } catch (error) {
     throw fail(error);
   }

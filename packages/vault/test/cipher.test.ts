@@ -93,6 +93,18 @@ describe('Keyring', () => {
     expect(cipher.open(keyId, 'v1.a.b.c', aad)).toBeNull();
   });
 
+  it('treats a sealed value that is not a string as not openable', () => {
+    const cipher = keyring();
+    const { keyId, sealed } = cipher.seal('top-secret-value', 'aad');
+    // A BLOB read back from a non-STRICT SQLite TEXT column comes back as bytes.
+    for (const odd of [new TextEncoder().encode(sealed), Buffer.from(sealed), 42, null, undefined, {}]) {
+      const value = odd as unknown as string;
+      expect(cipher.open(keyId, value, 'aad'), String(odd)).toBeNull();
+      expect(cipher.openAny(value, 'aad'), String(odd)).toBeNull();
+      expect(isV2Sealed(value), String(odd)).toBe(false);
+    }
+  });
+
   it('opens rows sealed under a previous key and reseals under the current one', () => {
     const oldKey = newKey();
     const sealedOld = keyring(oldKey).seal('rotate-me', 'aad');

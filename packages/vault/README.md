@@ -377,6 +377,15 @@ Related helpers:
   only to the person whose request it was.
 - When `aadFor` throws while a secret is opened, the resolver throws a `SecretUnreadableError`, without the original
   error, which could quote the row.
+- A row the store hands back in another shape than `SecretRow` promises, such as a BLOB read from a loose SQLite TEXT
+  column, is unreadable too:
+  - a `binding` that is `null`, has an unknown `kind` or `placement`, or a field of the wrong type: the resolver
+    throws `SecretUnreadableError` before it checks the target, so such a row is never audited as a denied use;
+  - a `sealed` that is not a string: `SecretUnreadableError` when the value is opened, after the target was checked
+    (a wrong target is still a `SecretBindingError` and audited; `checkHttpUse`, which does not decrypt, passes);
+    `rekeyRows` reports it as `not_openable`.
+
+  `getVersion` returns the binding as the store gave it, without this check.
 
 For an SDK that attaches its key itself, with the `resolver` from above:
 
@@ -443,8 +452,9 @@ There are two kinds of redaction, for two audiences.
   passed through `sanitize` keeps them; per-request redaction does not use the set and works either way. The switch
   is per resolver and per `staticHttpCredential`: one left at the default keeps adding values.
 
-In a response body, `safeFetch` rewrites JSON as JSON only when the `content-type` contains `json`; any other body is
-redacted as plain text.
+In a response body, `safeFetch` redacts a body that is valid JSON token by token, whatever its `content-type` says,
+so it stays valid JSON; any other body, and a JSON body whose echo spans tokens, is redacted as plain text (see "What
+is redacted" in the `@carnaby/safe-fetch` README).
 
 ## Rotating the key
 
