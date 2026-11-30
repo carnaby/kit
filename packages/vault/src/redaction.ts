@@ -23,21 +23,25 @@ function redactionSet(): Set<string> {
   return created;
 }
 
-/** Every decrypted or sent value joins the process redaction set and is never removed (also after replace). */
+/**
+ * Adds a value to the process redaction set; it is never removed (also after replace). The resolver and
+ * `staticHttpCredential` call it for every value they decrypt or send, unless created with `rememberValues: false`.
+ */
 export function rememberSecretValue(value: string): void {
   if (value.length >= MIN_REDACTION_LENGTH) {
     redactionSet().add(value);
   }
 }
 
-/** A copy of the values remembered so far in this process. */
+/** A copy of the values remembered so far in this process (none from a resolver with `rememberValues: false`). */
 export function getResolvedSecretValues(): readonly string[] {
   return [...redactionSet()];
 }
 
 /**
  * Replaces every remembered value in `text`, in every spelling `redactEcho` knows. For the operator's own logs only,
- * never for text shown to a user of a multi-user app: it would confirm a guess of another user's value.
+ * never for text shown to a user of a multi-user app: it would confirm a guess of another user's value. A value
+ * opened by a resolver with `rememberValues: false` is not in the set, so it is left in `text`.
  */
 export function sanitize(text: string): string {
   return redactEcho(text, getResolvedSecretValues());

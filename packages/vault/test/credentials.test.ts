@@ -185,16 +185,26 @@ describe('vault credential providers', () => {
     expect(calls).toEqual(['llm-api-key https://api.example.com/v1/chat/completions llm hop:t']);
   });
 
-  it('sends a value from outside the vault without remembering it with rememberValue: false', async () => {
+  it('sends a value from outside the vault without remembering it with rememberValues: false', async () => {
     const provider = staticHttpCredential({
       ref: 'legacy-token',
       value: 'static-not-remembered-1',
       binding: MONITOR,
-      rememberValue: false,
+      rememberValues: false,
     });
     const sent = await provider(new URL('https://status.example/summary.json'), hopAt(0));
     expect(sent?.value).toBe('static-not-remembered-1');
     expect(getResolvedSecretValues()).not.toContain('static-not-remembered-1');
+
+    // Any value but false remembers, as in the resolver (a JavaScript caller).
+    const loose = staticHttpCredential({
+      ref: 'legacy-token',
+      value: 'static-remembered-null-1',
+      binding: MONITOR,
+      rememberValues: null as unknown as boolean,
+    });
+    await loose(new URL('https://status.example/summary.json'), hopAt(0));
+    expect(getResolvedSecretValues()).toContain('static-remembered-null-1');
   });
 
   it('sends a value from outside the vault only inside its binding and remembers it', async () => {
@@ -390,6 +400,129 @@ describe('vault credential providers', () => {
     expect((viaGuard as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
     expect(sdkAudit.denied).toEqual([{ row: guarded, target: 'https://other.example/[REDACTED]', use }]);
     expect(a.requests.map((r) => r.url)).toEqual(['/v1/start', '/v1/start', '/v1/start']);
+  });
+
+  it('redacts the refused target in the error even through a wrapper that drops the hop redactor', async () => {
+    const a = await startServer((req, res) => {
+      const sent = req.headers['x-api-key'] ?? 'none';
+      res.writeHead(302, { location: `https://other.example/${sent}` }).end();
+    });
+    const binding: HttpSecretBinding = {
+      kind: 'http',
+      origin: a.origin,
+      pathPrefix: '/v1/',
+      placement: 'header',
+      paramName: 'X-Api-Key',
+    };
+    const keyring = newKeyring();
+    const row = sealRow(keyring, { ref: 'api-token', binding, value: 'wrapped-vault-value-1' });
+    const sdkRow = sealRow(keyring, { ref: 'llm-api-key', binding, value: 'wrapped-sdk-key-0001' });
+    const resolver = new SecretResolver({ store: memoryStore([row, sdkRow]), keyring, aadFor });
+    const use: TestUse = { client: 'http-step' };
+    // A wrapper that compiles (it passes options) but drops the redactor the helper gave it.
+    const dropping = {
+      resolveForHttp: (ref: string, url: string, u: TestUse) => resolver.resolveForHttp(ref, url, u, {}),
+      checkHttpUse: (ref: string, url: string, u: TestUse) => resolver.checkHttpUse(ref, url, u, {}),
+    };
+
+    const viaVault = await rejection(
+      safeFetch(`${a.origin}/v1/start`, undefined, {
+        privateHosts: LOCAL,
+        dnsResolver: NO_NAME,
+        credentials: [vaultHttpCredential({ resolver: dropping, ref: 'api-token', use })],
+      }),
+    );
+    expect(viaVault).toBeInstanceOf(SecretBindingError);
+    const vaultError = viaVault as SecretBindingError;
+    expect(vaultError.ref).toBe('api-token');
+    expect(vaultError.target).toBe('https://other.example/[REDACTED]');
+    expect(vaultError.message).not.toContain('wrapped-vault-value-1');
+    expect(vaultError.allowed).toBe(`http · ${a.origin}/v1/ · header X-Api-Key`);
+
+    const viaGuard = await rejection(
+      safeFetch(
+        `${a.origin}/v1/start`,
+        { headers: { 'X-Api-Key': 'wrapped-sdk-key-0001' } },
+        {
+          privateHosts: LOCAL,
+          dnsResolver: NO_NAME,
+          redactValues: ['wrapped-sdk-key-0001'],
+          beforeHop: vaultBindingGuard({ resolver: dropping, ref: 'llm-api-key', use }),
+        },
+      ),
+    );
+    expect(viaGuard).toBeInstanceOf(SecretBindingError);
+    expect((viaGuard as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+    expect((viaGuard as SecretBindingError).message).not.toContain('wrapped-sdk-key-0001');
+  });
+
+  it('still redacts per request with the process set turned off, and keeps every value out of it', async () => {
+    const a = await startServer((req, res) => {
+      if (req.url === '/v1/echo') {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end(`you sent ${req.headers['x-api-key']}`);
+        return;
+      }
+      res.writeHead(302, { location: `https://other.example/${req.headers['x-api-key'] ?? 'none'}` }).end();
+    });
+    const binding: HttpSecretBinding = {
+      kind: 'http',
+      origin: a.origin,
+      pathPrefix: '/v1/',
+      placement: 'header',
+      paramName: 'X-Api-Key',
+    };
+    const keyring = newKeyring();
+    const row = sealRow(keyring, { ref: 'api-token', binding, value: 'forgotten-vault-value-1' });
+    const sdkRow = sealRow(keyring, { ref: 'llm-api-key', binding, value: 'forgotten-sdk-key-0001' });
+    const audit = memoryAudit();
+    const resolver = new SecretResolver({
+      store: memoryStore([row, sdkRow]),
+      keyring,
+      aadFor,
+      audit,
+      rememberValues: false,
+    });
+    const use: TestUse = { client: 'http-step' };
+
+    const viaVault = await rejection(
+      safeFetch(`${a.origin}/v1/start`, undefined, {
+        privateHosts: LOCAL,
+        dnsResolver: NO_NAME,
+        credentials: [vaultHttpCredential({ resolver, ref: 'api-token', use })],
+      }),
+    );
+    expect((viaVault as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+    expect(audit.denied).toEqual([{ row, target: 'https://other.example/[REDACTED]', use }]);
+
+    const viaStatic = await rejection(
+      safeFetch(`${a.origin}/v1/start`, undefined, {
+        privateHosts: LOCAL,
+        dnsResolver: NO_NAME,
+        credentials: [
+          staticHttpCredential({
+            ref: 'env-key',
+            value: 'forgotten-static-value-1',
+            binding,
+            rememberValues: false,
+          }),
+        ],
+      }),
+    );
+    expect((viaStatic as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+
+    const sdk = await vaultSdkCredential({ resolver, ref: 'llm-api-key', use, url: `${a.origin}/v1/` });
+    const guarded = createSafeFetch({
+      privateHosts: LOCAL,
+      beforeHop: sdk.beforeHop,
+      redactValues: sdk.redactValues,
+      dnsResolver: NO_NAME,
+    });
+    const echoed = await guarded(`${a.origin}/v1/echo`, { headers: { 'X-Api-Key': sdk.value } });
+    expect(await echoed.text()).toBe('you sent [REDACTED]');
+
+    expect(getResolvedSecretValues()).not.toContain('forgotten-vault-value-1');
+    expect(getResolvedSecretValues()).not.toContain('forgotten-static-value-1');
+    expect(getResolvedSecretValues()).not.toContain('forgotten-sdk-key-0001');
   });
 
   it('redacts a value of another provider of the same request', async () => {

@@ -50,7 +50,9 @@ export interface SecretResolverOptions<U> {
    * Add every decrypted value to the process redaction set (`sanitize`, `getResolvedSecretValues`); default true.
    * That set is never emptied, so with true every value this resolver ever opened, also of replaced and deleted
    * secrets, stays in memory for the life of the process. Pass false when nothing reads the set, e.g. in a
-   * multi-user application that redacts per request only.
+   * multi-user application that redacts per request only. With false, `sanitize` and `getResolvedSecretValues` do not
+   * know the values this resolver opens. Only false turns it off. Per-request redaction does not use the set and works
+   * either way.
    */
   rememberValues?: boolean;
 }
@@ -61,7 +63,11 @@ export interface SmtpTarget {
   user: string | undefined;
 }
 
-/** Options of one binding check. */
+/**
+ * Options of one binding check, a required argument of `resolveForHttp` and `checkHttpUse`: a wrapper around the
+ * resolver that forwards three arguments then fails to compile instead of silently dropping the hop's redactor. A
+ * caller that drives the resolver itself, without a hop, passes `{}`.
+ */
 export interface ResolveOptions {
   /**
    * Redacts the refused target in the error and the audit, usually `HopContext.redact`: the values this request sent
@@ -89,12 +95,13 @@ export class SecretResolver<U> {
   readonly #audit: AuditSink<U> | undefined;
   readonly #rememberValues: boolean;
 
-  constructor({ store, keyring, aadFor, audit, rememberValues = true }: SecretResolverOptions<U>) {
+  constructor({ store, keyring, aadFor, audit, rememberValues }: SecretResolverOptions<U>) {
     this.#store = store;
     this.#keyring = keyring;
     this.#aadFor = aadFor;
     this.#audit = audit;
-    this.#rememberValues = rememberValues;
+    // Only false turns it off, as in staticHttpCredential.
+    this.#rememberValues = rememberValues !== false;
   }
 
   get enabled(): boolean {
@@ -105,7 +112,7 @@ export class SecretResolver<U> {
     ref: string,
     url: string,
     use: U,
-    options?: ResolveOptions,
+    options: ResolveOptions,
   ): Promise<AttachableCredential> {
     const { row, keyring } = await this.#read(ref);
     const binding = row.binding;
@@ -129,7 +136,7 @@ export class SecretResolver<U> {
   }
 
   /** Binding check and use record without decrypting, for clients that attach the key themselves. */
-  async checkHttpUse(ref: string, url: string, use: U, options?: ResolveOptions): Promise<void> {
+  async checkHttpUse(ref: string, url: string, use: U, options: ResolveOptions): Promise<void> {
     const { row, keyring } = await this.#read(ref);
     const binding = row.binding;
     if (binding.kind !== 'http' || !httpBindingMatches(binding, url).ok) {

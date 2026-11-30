@@ -73,6 +73,7 @@ describe('SecretResolver', () => {
       'monitor-token',
       'https://status.example/summary.json',
       use,
+      {},
     );
     expect(resolved).toEqual({
       placement: 'header',
@@ -88,7 +89,7 @@ describe('SecretResolver', () => {
   it('denies another target, audits use_denied without the query and never mentions the value', async () => {
     const use: TestUse = { client: 'monitor', runId: 'run-2', stepId: 'collect-sources' };
     const error = await rejection(
-      resolver.resolveForHttp('monitor-token', 'https://evil.example/summary.json?token=1', use),
+      resolver.resolveForHttp('monitor-token', 'https://evil.example/summary.json?token=1', use, {}),
     );
     expect(error).toBeInstanceOf(SecretBindingError);
     const e = error as SecretBindingError;
@@ -111,8 +112,8 @@ describe('SecretResolver', () => {
     const target = 'https://evil.example/remembered-elsewhere-1/echoed-1';
     const redact = (text: string) => text.replace('echoed-1', '[REDACTED]');
     const errors = [
-      await rejection(resolver.resolveForHttp('monitor-token', target, USE)),
-      await rejection(resolver.checkHttpUse('monitor-token', target, USE)),
+      await rejection(resolver.resolveForHttp('monitor-token', target, USE, {})),
+      await rejection(resolver.checkHttpUse('monitor-token', target, USE, {})),
       await rejection(resolver.resolveForHttp('monitor-token', target, USE, { redact })),
       await rejection(resolver.checkHttpUse('monitor-token', target, USE, { redact })),
       await rejection(resolver.resolveForHttp('monitor-token', target, USE, {})),
@@ -177,23 +178,23 @@ describe('SecretResolver', () => {
       ),
     ).rejects.toBeInstanceOf(SecretBindingError);
     await expect(
-      resolver.resolveForHttp('smtp-password', 'https://smtp.example.com/', { client: 'http-step' }),
+      resolver.resolveForHttp('smtp-password', 'https://smtp.example.com/', { client: 'http-step' }, {}),
     ).rejects.toBeInstanceOf(SecretBindingError);
   });
 
   it('reports missing, unreadable and disabled vault clearly', async () => {
-    await expect(resolver.resolveForHttp('missing-token', 'https://f.example/', USE)).rejects.toThrow(
+    await expect(resolver.resolveForHttp('missing-token', 'https://f.example/', USE, {})).rejects.toThrow(
       'Secret `missing-token` does not exist.',
     );
-    await expect(resolver.resolveForHttp('missing-token', 'https://f.example/', USE)).rejects.toBeInstanceOf(
-      SecretNotFoundError,
-    );
+    await expect(
+      resolver.resolveForHttp('missing-token', 'https://f.example/', USE, {}),
+    ).rejects.toBeInstanceOf(SecretNotFoundError);
     const otherKey = new SecretResolver({ store, keyring: newKeyring(), aadFor });
     await expect(
-      otherKey.resolveForHttp('monitor-token', 'https://status.example/x', USE),
+      otherKey.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
     await expect(
-      otherKey.checkHttpUse('monitor-token', 'https://status.example/x', USE),
+      otherKey.checkHttpUse('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
     const disabled = new SecretResolver({
       store: { ...memoryStore([row]), enabled: false },
@@ -202,7 +203,7 @@ describe('SecretResolver', () => {
     });
     expect(disabled.enabled).toBe(false);
     await expect(
-      disabled.resolveForHttp('monitor-token', 'https://status.example/x', USE),
+      disabled.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretsDisabledError);
     expect(await disabled.getVersion('monitor-token')).toBeNull();
     expect(isSecretError(new SecretNotFoundError('x'))).toBe(true);
@@ -217,7 +218,7 @@ describe('SecretResolver', () => {
       const broken = new SecretResolver({ store, keyring, aadFor: failing, audit });
       const uses = store.uses.length;
       const error = await broken
-        .resolveForHttp('monitor-token', 'https://status.example/x', USE)
+        .resolveForHttp('monitor-token', 'https://status.example/x', USE, {})
         .catch((e) => e);
       expect(error).toBeInstanceOf(SecretUnreadableError);
       expect((error as Error).cause).toBeUndefined();
@@ -231,13 +232,13 @@ describe('SecretResolver', () => {
     expect(noKey.enabled).toBe(false);
     expect(resolver.enabled).toBe(true);
     for (const attempt of [
-      noKey.resolveForHttp('monitor-token', 'https://status.example/x', USE),
+      noKey.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
       noKey.resolveForSmtp(
         'monitor-token',
         { host: 'smtp.example.com', port: 587, user: 'k@example.com' },
         USE,
       ),
-      noKey.checkHttpUse('monitor-token', 'https://status.example/x', USE),
+      noKey.checkHttpUse('monitor-token', 'https://status.example/x', USE, {}),
     ]) {
       const error = await rejection(attempt);
       expect(error).toBeInstanceOf(SecretsDisabledError);
@@ -252,10 +253,10 @@ describe('SecretResolver', () => {
   it('checks a binding without decrypting (client-attached key guard) and exposes the revision', async () => {
     const open = vi.spyOn(keyring, 'open');
     const use: TestUse = { client: 'monitor', runId: 'run-3', stepId: 's' };
-    await resolver.checkHttpUse('monitor-token', 'https://status.example/checks.json', use);
+    await resolver.checkHttpUse('monitor-token', 'https://status.example/checks.json', use, {});
     expect(store.uses).toEqual([{ row, use }]);
     await expect(
-      resolver.checkHttpUse('monitor-token', 'https://other.example/', USE),
+      resolver.checkHttpUse('monitor-token', 'https://other.example/', USE, {}),
     ).rejects.toBeInstanceOf(SecretBindingError);
     expect(audit.denied).toEqual([{ row, target: 'https://other.example/', use: USE }]);
     expect(open).not.toHaveBeenCalled();
@@ -277,11 +278,11 @@ describe('SecretResolver', () => {
   it('passes a readable-key check without opening the value: a damaged ciphertext is not its business', async () => {
     store.rows.set('monitor-token', { ...row, sealed: 'v2.damaged' });
     await expect(
-      resolver.checkHttpUse('monitor-token', 'https://status.example/x', USE),
+      resolver.checkHttpUse('monitor-token', 'https://status.example/x', USE, {}),
     ).resolves.toBeUndefined();
     store.rows.set('monitor-token', { ...row, keyId: '0000000000000000' });
     await expect(
-      resolver.checkHttpUse('monitor-token', 'https://status.example/x', USE),
+      resolver.checkHttpUse('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
     expect(store.uses).toHaveLength(1);
   });
@@ -308,11 +309,11 @@ describe('SecretResolver', () => {
 
   it('decrypts the very row whose binding it checked (one read)', async () => {
     const spy = vi.spyOn(store, 'get');
-    await resolver.resolveForHttp('monitor-token', 'https://status.example/v1/x', USE);
+    await resolver.resolveForHttp('monitor-token', 'https://status.example/v1/x', USE, {});
     expect(spy).toHaveBeenCalledTimes(1);
     await resolver.resolveForSmtp('monitor-token', { host: 'h', port: 1, user: 'u' }, USE).catch(() => {});
     expect(spy).toHaveBeenCalledTimes(2);
-    await resolver.checkHttpUse('monitor-token', 'https://status.example/v1/x', USE);
+    await resolver.checkHttpUse('monitor-token', 'https://status.example/v1/x', USE, {});
     expect(spy).toHaveBeenCalledTimes(3);
   });
 
@@ -328,7 +329,7 @@ describe('SecretResolver', () => {
       },
     };
     const guarded = new SecretResolver({ store: racing, keyring, aadFor });
-    expect((await guarded.resolveForHttp('monitor-token', 'https://status.example/x', USE)).value).toBe(
+    expect((await guarded.resolveForHttp('monitor-token', 'https://status.example/x', USE, {})).value).toBe(
       'resolver-value-001',
     );
     expect(getResolvedSecretValues()).not.toContain('swapped-secret-value');
@@ -339,18 +340,18 @@ describe('SecretResolver', () => {
     const evil: HttpSecretBinding = { ...MONITOR, origin: 'https://evil.example' };
     store.rows.set('monitor-token', { ...row, binding: evil });
     await expect(
-      resolver.resolveForHttp('monitor-token', 'https://evil.example/x', USE),
+      resolver.resolveForHttp('monitor-token', 'https://evil.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
     store.rows.set('monitor-token', { ...row, owner: 'someone-else' });
     await expect(
-      resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE),
+      resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
     expect(store.uses).toEqual([]);
   });
 
   it('opens with the row key id and the AAD of that row', async () => {
     const open = vi.spyOn(keyring, 'open');
-    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE);
+    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {});
     expect(open).toHaveBeenCalledWith(row.keyId, row.sealed, aadFor(row));
   });
 
@@ -364,11 +365,11 @@ describe('SecretResolver', () => {
     vi.spyOn(store, 'recordUse').mockImplementation(async () => {
       order.push('recordUse');
     });
-    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE);
+    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {});
     expect(order).toEqual(['open', 'recordUse']);
     const otherKey = new SecretResolver({ store, keyring: newKeyring(), aadFor });
     await expect(
-      otherKey.resolveForHttp('monitor-token', 'https://status.example/x', USE),
+      otherKey.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
     expect(order).toEqual(['open', 'recordUse']);
   });
@@ -376,9 +377,9 @@ describe('SecretResolver', () => {
   it('lets a store or audit failure through and returns no value then', async () => {
     const failing = new Error('store offline');
     vi.spyOn(store, 'recordUse').mockRejectedValueOnce(failing);
-    expect(await rejection(resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE))).toBe(
-      failing,
-    );
+    expect(
+      await rejection(resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {})),
+    ).toBe(failing);
     const auditFailure = new Error('audit offline');
     const broken = new SecretResolver({
       store,
@@ -390,29 +391,31 @@ describe('SecretResolver', () => {
         },
       },
     });
-    expect(await rejection(broken.resolveForHttp('monitor-token', 'https://evil.example/', USE))).toBe(
+    expect(await rejection(broken.resolveForHttp('monitor-token', 'https://evil.example/', USE, {}))).toBe(
       auditFailure,
     );
   });
 
   it('works without an audit sink', async () => {
     const quiet = new SecretResolver({ store, keyring, aadFor });
-    await expect(quiet.resolveForHttp('monitor-token', 'https://evil.example/', USE)).rejects.toBeInstanceOf(
-      SecretBindingError,
-    );
+    await expect(
+      quiet.resolveForHttp('monitor-token', 'https://evil.example/', USE, {}),
+    ).rejects.toBeInstanceOf(SecretBindingError);
   });
 
   it('does not remember values shorter than 4 characters', async () => {
     store.rows.set('short-one', sealRow(keyring, { ref: 'short-one', binding: MONITOR, value: 'ab3' }));
     store.rows.set('four', sealRow(keyring, { ref: 'four', binding: MONITOR, value: 'abc4' }));
-    expect((await resolver.resolveForHttp('short-one', 'https://status.example/x', USE)).value).toBe('ab3');
-    await resolver.resolveForHttp('four', 'https://status.example/x', USE);
+    expect((await resolver.resolveForHttp('short-one', 'https://status.example/x', USE, {})).value).toBe(
+      'ab3',
+    );
+    await resolver.resolveForHttp('four', 'https://status.example/x', USE, {});
     expect(getResolvedSecretValues()).not.toContain('ab3');
     expect(getResolvedSecretValues()).toContain('abc4');
   });
 
   it('keeps an old value in the redaction set after replace and delete', async () => {
-    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE);
+    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {});
     store.rows.set(
       'monitor-token',
       sealRow(keyring, {
@@ -423,7 +426,7 @@ describe('SecretResolver', () => {
         revision: 2,
       }),
     );
-    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE);
+    await resolver.resolveForHttp('monitor-token', 'https://status.example/x', USE, {});
     store.rows.delete('monitor-token');
     expect(getResolvedSecretValues()).toEqual(
       expect.arrayContaining(['resolver-value-001', 'resolver-value-new']),
@@ -436,7 +439,7 @@ describe('SecretResolver', () => {
       sealRow(keyring, { ref: 'not-remembered', binding: MONITOR, value: 'resolver-not-remembered-1' }),
     );
     const forgetful = new SecretResolver({ store, keyring, aadFor, audit, rememberValues: false });
-    const resolved = await forgetful.resolveForHttp('not-remembered', 'https://status.example/x', USE);
+    const resolved = await forgetful.resolveForHttp('not-remembered', 'https://status.example/x', USE, {});
     expect(resolved.value).toBe('resolver-not-remembered-1');
     expect(store.uses.map((u) => u.row.ref)).toEqual(['not-remembered']);
     const smtpRow = sealRow(keyring, {
@@ -445,23 +448,54 @@ describe('SecretResolver', () => {
       value: 'smtp-not-remembered-1',
     });
     store.rows.set('smtp-not-remembered', smtpRow);
-    await forgetful.resolveForSmtp(
+    const smtp = await forgetful.resolveForSmtp(
       'smtp-not-remembered',
       { host: 'mail.example', port: 587, user: 'robot' },
       USE,
     );
+    expect(smtp).toEqual({ value: 'smtp-not-remembered-1' });
     expect(getResolvedSecretValues()).not.toContain('resolver-not-remembered-1');
     expect(getResolvedSecretValues()).not.toContain('smtp-not-remembered-1');
+  });
+
+  it('remembers with rememberValues true, and with any value but false (a JavaScript caller)', async () => {
+    store.rows.set(
+      'remembered-true',
+      sealRow(keyring, { ref: 'remembered-true', binding: MONITOR, value: 'resolver-remembered-true-1' }),
+    );
+    store.rows.set(
+      'remembered-null',
+      sealRow(keyring, { ref: 'remembered-null', binding: MONITOR, value: 'resolver-remembered-null-1' }),
+    );
+    const explicit = new SecretResolver({ store, keyring, aadFor, rememberValues: true });
+    await explicit.resolveForHttp('remembered-true', 'https://status.example/x', USE, {});
+    const loose = new SecretResolver({ store, keyring, aadFor, rememberValues: null as unknown as boolean });
+    await loose.resolveForHttp('remembered-null', 'https://status.example/x', USE, {});
+    expect(getResolvedSecretValues()).toEqual(
+      expect.arrayContaining(['resolver-remembered-true-1', 'resolver-remembered-null-1']),
+    );
+  });
+
+  it('takes options as a required argument, so a wrapper that forwards three arguments does not compile', () => {
+    const wrap = (inner: SecretResolver<TestUse>) => ({
+      resolveForHttp: (ref: string, url: string, use: TestUse) =>
+        // @ts-expect-error a wrapper must pass options (the hop's redactor) on
+        inner.resolveForHttp(ref, url, use),
+      checkHttpUse: (ref: string, url: string, use: TestUse) =>
+        // @ts-expect-error a wrapper must pass options (the hop's redactor) on
+        inner.checkHttpUse(ref, url, use),
+    });
+    expect(typeof wrap).toBe('function');
   });
 
   it('checks the binding before decrypting: a wrong target on an unreadable secret is a binding error', async () => {
     const otherKey = new SecretResolver({ store, keyring: newKeyring(), aadFor, audit });
     await expect(
-      otherKey.resolveForHttp('monitor-token', 'https://evil.example/', USE),
+      otherKey.resolveForHttp('monitor-token', 'https://evil.example/', USE, {}),
     ).rejects.toBeInstanceOf(SecretBindingError);
-    await expect(otherKey.checkHttpUse('monitor-token', 'https://evil.example/', USE)).rejects.toBeInstanceOf(
-      SecretBindingError,
-    );
+    await expect(
+      otherKey.checkHttpUse('monitor-token', 'https://evil.example/', USE, {}),
+    ).rejects.toBeInstanceOf(SecretBindingError);
     expect(audit.denied).toHaveLength(2);
   });
 
@@ -485,12 +519,12 @@ describe('SecretResolver', () => {
     store.rows.set('smtp-password', smtpRow);
     const open = vi.spyOn(keyring, 'open');
     const asHttp = await rejection(
-      resolver.resolveForHttp('smtp-password', 'https://smtp.example.com/?x=1', USE),
+      resolver.resolveForHttp('smtp-password', 'https://smtp.example.com/?x=1', USE, {}),
     );
     expect(asHttp).toBeInstanceOf(SecretBindingError);
     expect((asHttp as SecretBindingError).allowed).toBe('smtp · k@example.com@smtp.example.com:587');
     await expect(
-      resolver.checkHttpUse('smtp-password', 'https://smtp.example.com/', USE),
+      resolver.checkHttpUse('smtp-password', 'https://smtp.example.com/', USE, {}),
     ).rejects.toBeInstanceOf(SecretBindingError);
     const asSmtp = await rejection(
       resolver.resolveForSmtp('monitor-token', { host: 'status.example', port: 587, user: undefined }, USE),

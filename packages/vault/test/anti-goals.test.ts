@@ -587,7 +587,7 @@ describe('anti-goals', () => {
       aadFor,
       audit,
     });
-    expect((await resolver.resolveForHttp('bob-api', 'https://bob.example.com/v1/x', USE)).value).toBe(
+    expect((await resolver.resolveForHttp('bob-api', 'https://bob.example.com/v1/x', USE, {})).value).toBe(
       'bob-secret-value-77',
     );
     const guess = 'https://elsewhere.example/bob-secret-value-77';
@@ -689,7 +689,7 @@ describe('anti-goals', () => {
       aadFor,
       audit,
     });
-    await resolver.resolveForHttp('bob-api', 'https://bob.example.com/v1/x', USE);
+    await resolver.resolveForHttp('bob-api', 'https://bob.example.com/v1/x', USE, {});
 
     const error = await failure(
       safeFetch(`${api.origin}/v1/x`, undefined, {

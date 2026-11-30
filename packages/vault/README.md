@@ -10,8 +10,8 @@ else.
   (AAD), so a row copied to another id, reference, owner or binding no longer opens.
 - Every use is checked on every hop of a request, redirects included, through
   [`@carnaby/safe-fetch`](https://github.com/carnaby/kit/tree/main/packages/safe-fetch).
-- Every decrypted value joins a process-wide set that `sanitize` removes from the operator's logs. Text shown to a
-  user is redacted per request instead; see "Redaction".
+- By default, every decrypted value joins a process-wide set that `sanitize` removes from the operator's logs
+  (`rememberValues: false` turns it off). Text shown to a user is redacted per request instead; see "Redaction".
 
 The package is storage-agnostic: you implement a small `SecretStore` over your own table. Node 24 or newer, ESM only.
 Values are sealed with AES-256-GCM.
@@ -239,7 +239,9 @@ it as `SecretRow.owner`, and make the reference unique per owner: replace `UNIQU
 Scoping reads to the right owner is the store's job: `get(ref)` must only find that user's rows.
 
 In an application with several users, build **one store and one resolver per owner**, bound to that owner's id: the
-store then cannot return another user's row whatever `ref` it is asked for.
+store then cannot return another user's row whatever `ref` it is asked for. Such an application shows users only
+per-request redaction (see "Redaction"); unless its own logs use `sanitize`, pass `rememberValues: false` to the
+resolver, so values are not kept in memory for the life of the process.
 
 The binding columns are never updated after creation. Changing one would make the stored value unreadable anyway,
 because they are part of the AAD; to move a secret to another target, create a new one.
@@ -338,6 +340,7 @@ const resolver = new SecretResolver<Use>({
   keyring, // null turns the vault off: every use then fails with SecretsDisabledError
   aadFor,
   audit,
+  // rememberValues: false, // keep decrypted values out of the process set (see "Redaction")
 });
 
 const response = await safeFetch(
@@ -363,8 +366,8 @@ Related helpers:
   SDK, the binding guard, and `[value]` for `redactValues`, so an echo of the key is redacted from the response and
   from a redirect hop's error and audit. `redactValues` only redacts; the guard is what stops a redirect to another
   target.
-- `staticHttpCredential({ ref, value, binding, rememberValue? })` binds a value that lives outside the vault (an
-  environment variable) the same way. `rememberValue: false` keeps the value out of the process redaction set.
+- `staticHttpCredential({ ref, value, binding, rememberValues? })` binds a value that lives outside the vault (an
+  environment variable) the same way. `rememberValues: false` keeps the value out of the process redaction set.
 - `resolver.resolveForSmtp(ref, { host, port, user }, use)` returns an SMTP password for a matching server and user.
 - `resolver.getVersion(ref)` returns `{ id, revision, binding }` without decrypting.
 - `isSecretError(error)` recognises the four secret errors (`SECRET_NOT_FOUND`, `SECRET_UNREADABLE`,
@@ -390,23 +393,27 @@ const fetch = createSafeFetch({ privateHosts, beforeHop: sdk.beforeHop, redactVa
 // Give the SDK both: new SdkClient({ apiKey: sdk.value, fetch })
 ```
 
-`resolveForHttp(ref, url, use, options?)` and `checkHttpUse(ref, url, use, options?)` take `ResolveOptions`, a
-`redact?: (text: string) => string` function. It is applied to the `target` of a refusal, in the `SecretBindingError`
-and in the `useDenied` audit. Without it nothing is redacted, because the target is then the URL your own code gave.
-`vaultHttpCredential`, `vaultBindingGuard` and `staticHttpCredential` pass `HopContext.redact` of the request for you,
-so with them a value that an earlier hop sent and a redirect echoed into the next target is replaced in the error and
-the audit. On hop 0 it changes nothing: that URL is the one your code gave, and nothing has been sent yet. Call the
-resolver directly with `redact` only when you drive it yourself.
+`resolveForHttp(ref, url, use, options)` and `checkHttpUse(ref, url, use, options)` take `ResolveOptions` as a
+required fourth argument, with an optional `redact?: (text: string) => string` function. It is applied to the
+`target` of a refusal, in the `SecretBindingError` and in the `useDenied` audit. Without it nothing is redacted,
+because the target is then the URL your own code gave. `vaultHttpCredential`, `vaultBindingGuard` and
+`staticHttpCredential` pass `HopContext.redact` of the request for you, so with them a value that an earlier hop sent
+and a redirect echoed into the next target is replaced in the error and the audit. On hop 0 it changes nothing: that
+URL is the one your code gave, and nothing has been sent yet. When you call the resolver directly, without a hop,
+pass `{}`.
 
 **A wrapper must pass `options` on.** The helpers accept anything with a matching `resolveForHttp` or `checkHttpUse`
-(`Pick<SecretResolver<U>, …>`). TypeScript accepts a function with fewer parameters there, so a wrapper written as
-`resolveForHttp: (ref, url, use) => resolver.resolveForHttp(ref, url, use)` compiles, but drops the `{ redact }` the
-helper passes: a redirect target that echoes a value sent on an earlier hop then reaches the error and the audit
-unredacted, and nothing fails. Declare the fourth parameter and pass it through:
+(`Pick<SecretResolver<U>, …>`), and a function with fewer parameters fits there. Because `options` is required, a
+wrapper that forwards only three arguments, `(ref, url, use) => resolver.resolveForHttp(ref, url, use)`, does not
+compile. A wrapper that passes `{}` instead of the helper's `options` compiles, and then a redirect target that echoes
+a value sent on an earlier hop reaches the `useDenied` audit unredacted (the helpers redact the error once more, but
+cannot reach the audit). Declare the fourth parameter and pass it through, in both methods when you wrap the resolver
+for `vaultSdkCredential`:
 
 ```ts
-const wrapped: Pick<SecretResolver<Use>, 'resolveForHttp'> = {
+const wrapped: Pick<SecretResolver<Use>, 'resolveForHttp' | 'checkHttpUse'> = {
   resolveForHttp: (ref, url, use, options) => resolver.resolveForHttp(ref, url, use, options),
+  checkHttpUse: (ref, url, use, options) => resolver.checkHttpUse(ref, url, use, options),
 };
 ```
 
@@ -424,13 +431,16 @@ There are two kinds of redaction, for two audiences.
   redacted. A user of a multi-user application can send a
   request to an address of their choosing and read the error, so redacting every secret in the process there would
   tell them, with a `[REDACTED]`, that their guess of someone else's value is right.
-- **Process-wide, for the operator.** Every value the resolver decrypts, and every value `staticHttpCredential` sends,
-  is added to a process-wide set (values shorter than 4 characters are skipped). `sanitize(text)` replaces them in
+- **Process-wide, for the operator.** By default, every value the resolver decrypts, and every value
+  `staticHttpCredential` sends, is added to a process-wide set (values shorter than 4 characters are skipped). `sanitize(text)` replaces them in
   every spelling `safeFetch` knows. Use it on your own log lines only. **Never use `sanitize` on a text that a user of
   a multi-user application can see**: it is an oracle for the values of other users. `rememberSecretValue` and
   `getResolvedSecretValues` belong to the same set. It is never emptied, also after a secret is replaced or deleted,
   so every value stays in memory for the life of the process. When nothing in your application reads the set, turn it
-  off: `new SecretResolver({ …, rememberValues: false })` and `staticHttpCredential({ …, rememberValue: false })`.
+  off: `new SecretResolver({ …, rememberValues: false })` and `staticHttpCredential({ …, rememberValues: false })`.
+  Only `false` turns it off. With it, `sanitize` and `getResolvedSecretValues` do not know those values, so a log line
+  passed through `sanitize` keeps them; per-request redaction does not use the set and works either way. The switch
+  is per resolver and per `staticHttpCredential`: one left at the default keeps adding values.
 
 In a response body, `safeFetch` rewrites JSON as JSON only when the `content-type` contains `json`; any other body is
 redacted as plain text.
