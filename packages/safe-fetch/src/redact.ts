@@ -38,6 +38,13 @@ interface Matcher {
    * for a readable partial redaction.
    */
   forms: string[];
+  /** The length of the longest needle made of digits only; 0 when there is none. */
+  digits: number;
+  /**
+   * Whether a value holds JSON punctuation (`"`, `,`, `:`, a bracket or a brace): only such a value can reach from one
+   * token of a JSON text into the next.
+   */
+  punctuated: boolean;
 }
 
 function matcher(values: readonly string[]): Matcher {
@@ -55,9 +62,11 @@ function matcher(values: readonly string[]): Matcher {
   // A loop, not Math.min(...): a spread of tens of thousands of needles overflows the call stack.
   let shortest = Number.POSITIVE_INFINITY;
   let longest = 0;
+  let digits = 0;
   for (const n of lowered) {
     shortest = Math.min(shortest, n.length);
     longest = Math.max(longest, n.length);
+    if (/^\d+$/.test(n)) digits = Math.max(digits, n.length);
   }
   return {
     needles: lowered,
@@ -68,6 +77,8 @@ function matcher(values: readonly string[]): Matcher {
       .filter((f) => f.length > 0)
       // Longest first, so a shorter form never splits a longer one.
       .sort((a, b) => b.length - a.length),
+    digits,
+    punctuated: values.some((v) => /[",:[\]{}]/.test(v)),
   };
 }
 
@@ -152,13 +163,16 @@ function contains(m: Matcher, s: string, rounds = DECODE_ROUNDS): boolean {
  * Whether a JSON number spells a value. Beside its source text, the number written two other ways: as JavaScript
  * prints it (a signed or decimal value, `-1.23456789e9` as `-1234567890`), and, when it is an integer, as its exact
  * digits past the 17 a double keeps (`1.2345678901e10` as `12345678901`). A number that is not an integer only
- * shares digits with a digits-only value and is left alone. Trailing zeros are put back only as many as a needle
- * could use.
+ * shares digits with a digits-only value and is left alone. Trailing zeros are put back only as many as the longest
+ * digits-only needle could use, and none without such a needle, so a huge exponent costs nothing.
  */
 function numberContains(m: Matcher, source: string, int: string, frac: string, exp: string): boolean {
   if (contains(m, source)) return true;
-  if (frac === '' && exp === '') return false;
+  const plain = frac === '' && exp === '';
+  // An integer of up to 15 digits prints as it is written; a longer one may print rounded or as `1e+21`.
+  if (plain && int.length <= 15) return false;
   if (contains(m, String(Number(source)))) return true;
+  if (plain) return false;
   const digits = int + frac;
   // Loops, not /0+$/: that is retried from every zero of an inner run, quadratic in a long number.
   let first = 0;
@@ -169,7 +183,7 @@ function numberContains(m: Matcher, source: string, int: string, frac: string, e
   const significant = digits.slice(first, end);
   const point = int.length - first + (exp === '' ? 0 : Number(exp));
   if (point < significant.length) return false;
-  return contains(m, significant + '0'.repeat(Math.min(point - significant.length, m.longest)));
+  return contains(m, significant + '0'.repeat(Math.min(point - significant.length, m.digits)));
 }
 
 /** A number as JavaScript prints it (or any other text), checked as a JSON number is. */
@@ -446,10 +460,12 @@ export interface EchoRedactor {
    */
   jsonText(text: string): string | null;
   /**
-   * Whether a needle shows in the text as it is, without decoding: what the JSON text pass leaves behind can only be a
-   * value spelled with the JSON structure (across tokens), since every decoded spelling sits inside one token.
+   * Whether the output of `jsonText` still carries a value: one spelled partly by the JSON structure, across tokens,
+   * with the contents of the tokens escaped or not. Only a value with JSON punctuation can reach from one token into
+   * the next, so for any other value it is enough to look for the needles as they are (a value equal to `true`, say);
+   * a value with punctuation gets the full check, with every decoding.
    */
-  literal(text: string): boolean;
+  leftOver(json: string): boolean;
 }
 
 const NO_VALUES: EchoRedactor = {
@@ -457,7 +473,7 @@ const NO_VALUES: EchoRedactor = {
   text: (t) => t,
   json: (v) => v,
   jsonText: (t) => t,
-  literal: () => false,
+  leftOver: () => false,
 };
 
 export function echoRedactor(values: readonly string[]): EchoRedactor {
@@ -469,8 +485,9 @@ export function echoRedactor(values: readonly string[]): EchoRedactor {
     text: (t) => scrub(m, t),
     json: (v) => redactValue(m, v),
     jsonText: (t) => redactJsonText(m, t),
-    literal: (t) => {
-      const lower = t.toLowerCase();
+    leftOver: (json) => {
+      if (m.punctuated) return contains(m, json);
+      const lower = json.toLowerCase();
       return m.needles.some((n) => lower.includes(n));
     },
   };

@@ -1111,6 +1111,60 @@ describe('echo redaction of JSON bodies', () => {
     }
   });
 
+  it('catches an echo across tokens whose parts the server escaped, in every mode', async () => {
+    // The structure is literal, the contents of the tokens are escaped: no spelling of the whole value is literal.
+    const cases: { value: string; body: string; secret: string }[] = [
+      // PHP json_encode escapes "/".
+      {
+        value: '{"name":"a/b","secret":"xyz123456"}',
+        body: '{"received":{"name":"a\\/b","secret":"xyz123456"},"keep":1}',
+        secret: 'xyz123456',
+      },
+      { value: 'user-1234","pass/5678', body: '["user-1234","pass%2F5678"]', secret: '5678' },
+      { value: 'user 1234","pass 5678', body: '["user+1234","pass+5678"]', secret: '5678' },
+      { value: 'Q-1234","P/5678', body: '["q-1234","p\\u002f5678"]', secret: '5678' },
+    ];
+    const server = await startServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://x');
+      res.writeHead(Number(url.searchParams.get('status') ?? 200), {
+        'content-type': url.searchParams.get('type') ?? 'application/json',
+      });
+      res.end(cases[Number(url.pathname.slice(1))]?.body ?? '');
+    });
+    for (const [index, { value, secret }] of cases.entries()) {
+      for (const [limits, query] of [
+        ['strict', '?type=text/plain'],
+        ['strict', ''],
+        ['strict', '?status=400'],
+        ['streaming', '?status=500&type=text/plain'],
+      ] as const) {
+        const label = `${value} ${limits}${query}`;
+        const text = await fetchText(`${server.origin}/${index}${query}`, value, limits);
+        expect(text, label).not.toContain(secret);
+      }
+    }
+  });
+
+  it('keeps what the JSON pass redacted when an echo of another value spans tokens', async () => {
+    const server = await bodyServer({
+      '/two': '{"n":1.2345678901e10,"m":-1.23456789e9,"list":[1234,5678],"keep":"ok"}',
+      '/marker': '{"n":1.2345678901e10,"keep":"ok"}',
+    });
+    const send = async (path: string, values: string[]) => {
+      const origin = server.origin;
+      const res = await safeFetch(`${origin}${path}?type=text/plain`, undefined, {
+        privateHosts: LOCAL,
+        credentials: values.map((v, i) => boundCredential(origin, v, 'header', `x-key-${i}`)),
+      });
+      return res.text();
+    };
+    const two = await send('/two', ['12345678901', '-1234567890', '1234,5678']);
+    for (const spelling of ['1.2345678901e10', '-1.23456789e9', '5678']) expect(two).not.toContain(spelling);
+    expect(two).toContain('"keep":"ok"');
+    // A value that the redaction marker itself spells must not let the rest go out unredacted.
+    expect(await send('/marker', ['12345678901', 'REDACTED'])).not.toContain('1.2345678901e10');
+  });
+
   it('redacts a number echoed a million levels deep and keeps the body valid JSON', async () => {
     const depth = 1_000_000;
     const server = await bodyServer({ '/deep': `${'['.repeat(depth)}${NUMERIC}${']'.repeat(depth)}` });

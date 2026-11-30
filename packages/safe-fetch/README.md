@@ -204,15 +204,21 @@ redacted token by token: only a key, a string or a number that carries a value i
 `"[REDACTED]"`), everything else stays byte for byte, and the body stays valid JSON. A value is also caught as a
 number in another spelling, such as `1.2345678901e10` for `12345678901` or `-1.23456789e9` for `-1234567890`; a
 number that only shares digits with a value, such as `1234567.8901`, is left alone. If a value is still found in the
-text after that (a value that is itself JSON echoed as structure, or one spread over two tokens), the body gets
-plain-text redaction instead, so redaction wins over validity. Any other body gets plain-text redaction; a body with
-nothing echoed goes out as it arrived.
+text after that (a value that is itself JSON echoed as structure, or one spread over two tokens, escaped or not), what
+the token pass produced gets plain-text redaction on top, so redaction wins over validity. Any other body gets
+plain-text redaction; a body with nothing echoed goes out as it arrived. Plain-text redaction replaces the plain
+spellings of a value in place and keeps the rest readable; a string that still holds another spelling, or one with
+the character `İ` (U+0130, whose lowercase is longer), is replaced whole.
 
-Redaction runs on the main thread, in one pass without a parse tree and without recursion, so its cost grows with the
-size of the body only. A typical 5 MB JSON body with an echo takes about 0.1 s; the costliest shape we know, 5 MB of
-short strings built to need every level of JSON and percent decoding, takes about 1 s on a fast machine, with or
-without an echo. To bound it further, lower `maxBytes`. The companion package
-[`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers that read encrypted secrets bound to their target.
+Redaction runs on the main thread, in one pass without a parse tree and without recursion, so its time grows with the
+size of the body only. On a fast machine a typical 5 MB JSON body with an echo takes about 0.1 s and a few MB of
+memory. The costliest shapes we know take about 1 s for 5 MB, with or without an echo: many short strings built to need
+every level of JSON and percent decoding, or numbers with a huge exponent when a value is long and digits-only. One
+long string full of escapes also needs about 60 bytes of memory per byte of body for a moment (about 300 MB for 5 MB).
+To bound time and memory, lower `maxBytes`.
+
+The companion package [`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers
+that read encrypted secrets bound to their target.
 
 ## Checking a URL before saving it
 
@@ -264,8 +270,8 @@ console.log(response.status, finalUrl);
 A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
 64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut, so a value cut in half at
 the limit is still caught in every spelling with one level of escaping (a value escaped as JSON inside a JSON string
-and cut at the limit can stay partly readable at the end of the body). A larger error body is cut, not `too_large`, and its `content-length` is not compared
-with the limit. If reading it fails for any reason other than an abort of your own signal (it runs out of time: the
+and cut at the limit can stay partly readable at the end of the body). A larger error body is cut, not `too_large`,
+and its `content-length` is not compared with the limit. If reading it fails for any reason other than an abort of your own signal (it runs out of time: the
 10 s default, your `timeoutMs` or an `AbortSignal.timeout` of yours; the connection drops; the body does not decode),
 you still get the response with its status and redacted headers and an **empty** body; nothing already read is
 returned. Any other abort of your own signal ends in `aborted`.

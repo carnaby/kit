@@ -377,10 +377,15 @@ Related helpers:
   only to the person whose request it was.
 - When `aadFor` throws while a secret is opened, the resolver throws a `SecretUnreadableError`, without the original
   error, which could quote the row.
-- A row the store hands back in another shape than `SecretRow` promises (a `sealed` that is not a string, a `binding`
-  that is `null`, has an unknown `kind` or `placement`, or a field of the wrong type, such as a BLOB read from a
-  loose SQLite TEXT column) is unreadable too: `SecretUnreadableError`, checked before the target, so it is never
-  audited as a denied use. `rekeyRows` reports a `sealed` that is not a string as `not_openable`.
+- A row the store hands back in another shape than `SecretRow` promises, such as a BLOB read from a loose SQLite TEXT
+  column, is unreadable too:
+  - a `binding` that is `null`, has an unknown `kind` or `placement`, or a field of the wrong type: the resolver
+    throws `SecretUnreadableError` before it checks the target, so such a row is never audited as a denied use;
+  - a `sealed` that is not a string: `SecretUnreadableError` when the value is opened, after the target was checked
+    (a wrong target is still a `SecretBindingError` and audited; `checkHttpUse`, which does not decrypt, passes);
+    `rekeyRows` reports it as `not_openable`.
+
+  `getVersion` returns the binding as the store gave it, without this check.
 
 For an SDK that attaches its key itself, with the `resolver` from above:
 
