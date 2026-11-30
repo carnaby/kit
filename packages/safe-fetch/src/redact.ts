@@ -41,9 +41,11 @@ interface Matcher {
   /** The length of the longest needle made of digits only; 0 when there is none. */
   digits: number;
   /**
-   * Whether a value holds a double quote. Only a string token has spellings other than the literal one (escapes,
-   * percent encoding, base64), and a value can leave a string token only through its closing quote, which no decoding
-   * removes: so only such a value can be spelled across tokens in anything but its literal form.
+   * Whether a value holds a double quote. Of the spellings the matcher decodes (escapes, percent encoding, base64),
+   * all live inside a string token, and a value can leave a string token only through its closing quote, which no
+   * decoding removes: so only such a value can be spelled across tokens in a decoded form. A value spanning tokens is
+   * otherwise matched as the server wrote the structure; a number written another way there, or other whitespace
+   * between the tokens, is not caught (nor was it before).
    */
   quoted: boolean;
 }
@@ -100,6 +102,11 @@ const SHORT_RUN = 64;
 
 const isHex = (c: number): boolean =>
   (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
+/** The value of the hex digit at `at`, which `isHex` accepted. */
+const hexValue = (s: string, at: number): number => {
+  const c = s.charCodeAt(at);
+  return c <= 0x39 ? c - 0x30 : (c | 0x20) - 0x57;
+};
 
 /**
  * The pieces of a decoded string, joined a few thousand at a time. The decoders are loops rather than a regular
@@ -145,10 +152,15 @@ function percentDecode(s: string): string {
     if (ascii && end - at <= 3 * SHORT_RUN) {
       let run = '';
       for (let k = at; k < end; k += 3)
-        run += String.fromCharCode(Number.parseInt(s.slice(k + 1, k + 3), 16));
+        run += String.fromCharCode(hexValue(s, k + 1) * 16 + hexValue(s, k + 2));
       out.push(run);
     } else {
-      out.push(Buffer.from(s.slice(at, end).replace(/%/g, ''), 'hex').toString('utf8'));
+      // Straight into one Buffer: no copy of the run without its "%" signs, which for a run of megabytes alone
+      // needed more heap than the output.
+      const bytes = Buffer.allocUnsafe((end - at) / 3);
+      for (let k = at, b = 0; k < end; k += 3, b += 1)
+        bytes[b] = hexValue(s, k + 1) * 16 + hexValue(s, k + 2);
+      out.push(bytes.toString('utf8'));
     }
     last = end;
     at = s.indexOf('%', end);
@@ -333,8 +345,13 @@ function redactJsonText(m: Matcher, text: string): string | null {
      * replacement can leave another spelling that only decoding the written-back escapes shows).
      */
     const writeBack = (value: string): string => {
-      const scrubbed = JSON.stringify(scrub(m, value, true));
-      return contains(m, scrubbed.slice(1, -1), DECODE_ROUNDS + 1) ? JSON.stringify(REDACTED) : scrubbed;
+      const partial = replaceForms(m.forms, value);
+      const written = JSON.stringify(partial);
+      // The written-back raw text decodes into the partial text on its first level, so this one check also covers
+      // the check `scrub` makes of the partial text.
+      return partial === REDACTED || contains(m, written.slice(1, -1), DECODE_ROUNDS + 1)
+        ? JSON.stringify(REDACTED)
+        : written;
     };
     if (!escaped) {
       if (contains(m, raw)) replace(start, i, writeBack(raw));
@@ -545,10 +562,10 @@ export interface EchoRedactor {
   jsonText(text: string): string | null;
   /**
    * Whether the output of `jsonText` still carries a value: one spelled partly by the JSON structure, across tokens,
-   * with the contents of the tokens escaped or not. Only a value with a double quote can leave a string token, the one
-   * kind of token with other spellings; any other value can span tokens only as it is (`true`, `1234,5678`), so its
-   * needles are looked for as they are, without case and with "+" read as a space. A value with a double quote gets
-   * the full check, with every decoding, which costs a pass over the whole result.
+   * with the contents of the tokens escaped or not. Only a value with a double quote can leave a string token in a
+   * decoded spelling (see `Matcher.quoted`); any other value can span tokens only as written (`true`, `1234,5678`), so
+   * its needles are looked for as they are, without case and with "+" read as a space. A value with a double quote
+   * gets the full check, with every decoding, which costs a pass over the whole result.
    */
   leftOver(json: string): boolean;
 }

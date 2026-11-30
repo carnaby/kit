@@ -204,8 +204,10 @@ redacted token by token: only a key, a string or a number that carries a value i
 `"[REDACTED]"`), everything else stays byte for byte, and the body stays valid JSON. A value is also caught as a
 number in another spelling, such as `1.2345678901e10` for `12345678901` or `-1.23456789e9` for `-1234567890`; a
 number that only shares digits with a value, such as `1234567.8901`, is left alone. If a value is still found in the
-text after that (a value that is itself JSON echoed as structure, or one spread over two tokens, escaped or not), what
-the token pass produced gets plain-text redaction on top, so redaction wins over validity. Any other body gets
+text after that (a value that is itself JSON echoed as structure, or one spread over two tokens, the contents of the
+tokens escaped or not), what the token pass produced gets plain-text redaction on top, so redaction wins over
+validity. Such a value is found when the server writes the structure as the value has it; with other whitespace
+between the tokens, or a number written another way, it is not. Any other body gets
 plain-text redaction; a body with nothing echoed goes out as it arrived. Plain-text redaction replaces the plain
 spellings of a value in place and keeps the rest readable; a string with an echo that still holds another spelling,
 or that has the character `İ` (U+0130, whose lowercase is longer), is replaced whole.
@@ -213,10 +215,10 @@ or that has the character `İ` (U+0130, whose lowercase is longer), is replaced 
 Redaction runs on the main thread, without a parse tree and without recursion, so its time and memory grow with the
 size of the body only. On a fast machine a typical 5 MB body takes well under 0.1 s. The costliest shapes we know,
 built to need every level of JSON and percent decoding (many short strings, or one long one, full of escapes), take
-up to about 0.8 s for 5 MB, JSON or not, with or without an echo; numbers with a huge exponent take about 1.2 s when
-a value is a long run of digits. Their memory is mostly garbage the engine collects when it must: they complete in a
-64 MB heap (`--max-old-space-size=64`), and with an unconstrained heap the process can grow by about 200 MB for a
-moment. To bound time and memory, lower `maxBytes`.
+about 0.5 s for 5 MB, JSON or not, and up to about 1.5 s with an echo or when a value holds a double quote; numbers
+with a huge exponent take about 1.2 s when a value is a long run of digits. Their memory is mostly garbage the engine
+collects when it must: they complete in a 64 MB heap (`--max-old-space-size=64`), and with an unconstrained heap the
+process can grow by about 250 MB for a moment. To bound time and memory, lower `maxBytes`.
 
 The companion package [`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers
 that read encrypted secrets bound to their target.

@@ -5,9 +5,10 @@
 Echo redaction of a body runs without a parse tree, a reviver, recursion or re-serialising, and its decoders are loops
 that keep only their output. A typical 5 MB JSON body with an echo takes well under 0.1 s instead of up to 1.5 s and
 hundreds of MB, and depth no longer reaches the call stack. The costliest shapes known, built to need every level of
-decoding, take up to about 0.8 s for 5 MB and complete in a 64 MB heap, where 0.1.0 runs out of memory (lower
-`maxBytes` to bound both further). Only the keys, strings and numbers that carry a value are rewritten; the rest of
-the body stays byte for byte (large numbers are no longer rounded, formatting is kept). A body that is valid JSON is
+decoding, take about 0.5 s for 5 MB (up to about 1.5 s with an echo or a value with a double quote) and complete
+in a 64 MB heap, where 0.1.0 runs out of memory (lower `maxBytes` to bound both further). Only the keys, strings and
+numbers that carry a value are rewritten; the rest of the body stays byte for byte (large numbers are no longer
+rounded, formatting is kept). A body that is valid JSON is
 redacted this way whatever its `content-type` says (also `application/JSON` or `text/plain`, with or without a byte
 order mark), so it stays valid JSON; if a value is still found afterwards (a value that is itself JSON echoed as
 structure, or spread over two tokens, escaped or not), the result gets plain-text redaction on top.

@@ -349,8 +349,10 @@ describe('redaction of numbers', () => {
   });
 
   it('checks an integer of more than 15 digits as JavaScript prints it', () => {
-    // 12345678901234567890 prints as 12345678901234567000, as the parsed walk sees it.
+    // 12345678901234567890 prints as 12345678901234567000, as the parsed walk sees it; 9007199254740993 (16 digits)
+    // as 9007199254740992.
     expect(json('12345678901234567000', '[12345678901234567890,7]')).toEqual([R, 7]);
+    expect(json('9007199254740992', '[9007199254740993,7]')).toEqual([R, 7]);
     expect(redactEchoJson([Number('12345678901234567890')], ['12345678901234567000'])).toEqual([R]);
   });
 
@@ -452,12 +454,22 @@ describe('cost of echo redaction', () => {
     const script = `const { echoRedactor } = await import(${JSON.stringify(source)});
       const bs = String.fromCharCode(92);
       const size = 5 * 1024 * 1024;
-      const strings = (unit) => '[' + (JSON.stringify(unit) + ',').repeat(Math.floor(size / (unit.length * 2 + 3))) + '0]';
+      const strings = (unit) => {
+        const token = JSON.stringify(unit) + ',';
+        return '[' + token.repeat(Math.floor(size / token.length)) + '0]';
+      };
+      const long = (unit) => JSON.stringify(unit.repeat(Math.floor(size / (JSON.stringify(unit).length - 2))));
       const shapes = {
         backslashes: strings(bs.repeat(16) + 'abcdefgh'),
         slashes: strings('a/b/c/d/e/f/g/h/'.replace(/\\//g, bs + '/')),
-        long: JSON.stringify(('%2525252541+' + bs + bs + 'n').repeat(Math.floor(size / 22))),
+        long: long('%2525252541+' + bs + bs + 'n'),
+        // One percent run of 5 MB, and dense short runs.
+        run: long('%41'),
+        percent: long('%41x'),
       };
+      for (const [name, text] of Object.entries(shapes)) {
+        if (text.length < size * 0.95) throw new Error('short ' + name + ' ' + text.length);
+      }
       for (const [name, text] of Object.entries(shapes)) {
         for (const value of ['user:pass/word', 'user_pass/word']) {
           const r = echoRedactor([value]);
@@ -523,11 +535,16 @@ describe('cost of echo redaction', () => {
       return seed / 2147483648;
     };
     // biome-ignore format: a table of fragments reads better on a few lines
-    const pieces = ['\\', '\\\\', '\\u', '\\u00', '\\u0041', '\\uD83D', '\\uDE00', '\\uzz12', '\\n', '\\x', '"', '/', 'u',
-      '%', '%4', '%41', '%2F', '%25', '%C4%8D', '%F0%9F%98%80', '%FF', '%c4', '%zz', 'a', 'B', '0', 'f', '+', ' ', '\u0130'];
+    const pieces = ['\\', '\\\\', '\\u', '\\u00', '\\u0041', '\\uD83D', '\\uDE00', '\\uzz12', '\\u004G', '\\u004g',
+      '\\u004:', '\\n', '\\x', '"', '/', 'u', '%', '%4', '%41', '%2F', '%25', '%C4%8D', '%F0%9F%98%80', '%FF', '%c4',
+      '%zz', '%80', '%9F', '%7F', '%8a', '%4G', '%4g', '%4:', '%4@', '%4`', 'a', 'B', '0', 'f', '+', ' ', '\u0130'];
+    const fixed = ['%41'.repeat(64), '%41'.repeat(65), `${'%41'.repeat(64)}%C4%8D`, '%80', '%9F%41', 'x%7F'];
     for (let round = 0; round < 20_000; round += 1) {
       const length = round < 19_990 ? Math.floor(next() * 12) : 2000 + Math.floor(next() * 4000);
-      const s = Array.from({ length }, () => pieces[Math.floor(next() * pieces.length)]).join('');
+      const s =
+        round < fixed.length
+          ? (fixed[round] as string)
+          : Array.from({ length }, () => pieces[Math.floor(next() * pieces.length)]).join('');
       expect(decoders.unescapeJson(s), s).toBe(unescapeRef(s));
       expect(decoders.percentDecode(s), s).toBe(percentRef(s));
     }
