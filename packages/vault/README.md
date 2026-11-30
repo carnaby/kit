@@ -406,8 +406,8 @@ pass `{}`.
 (`Pick<SecretResolver<U>, …>`), and a function with fewer parameters fits there. Because `options` is required, a
 wrapper that forwards only three arguments, `(ref, url, use) => resolver.resolveForHttp(ref, url, use)`, does not
 compile. A wrapper that passes `{}` instead of the helper's `options` compiles, and then a redirect target that echoes
-a value sent on an earlier hop reaches the `useDenied` audit unredacted (the helpers redact the error once more, but
-cannot reach the audit). Declare the fourth parameter and pass it through, in both methods when you wrap the resolver
+a value sent on an earlier hop reaches the `useDenied` audit unredacted (the helpers redact a `SecretBindingError` the
+wrapper lets through once more, but cannot reach the audit). Declare the fourth parameter and pass it through, in both methods when you wrap the resolver
 for `vaultSdkCredential`:
 
 ```ts
@@ -428,16 +428,17 @@ There are two kinds of redaction, for two audiences.
 
 - **Per request, for what a user can see.** Errors and audit entries of a request are redacted only of the values that
   this request sent on earlier hops (and `redactValues` of `safeFetch`); hop 0, the URL your code gave, is never
-  redacted. A user of a multi-user application can send a
-  request to an address of their choosing and read the error, so redacting every secret in the process there would
-  tell them, with a `[REDACTED]`, that their guess of someone else's value is right.
+  redacted. A user of a multi-user application can send a request to an address of their choosing and read the
+  error, so redacting every secret in the process there would tell them, with a `[REDACTED]`, that their guess of
+  someone else's value is right.
 - **Process-wide, for the operator.** By default, every value the resolver decrypts, and every value
-  `staticHttpCredential` sends, is added to a process-wide set (values shorter than 4 characters are skipped). `sanitize(text)` replaces them in
-  every spelling `safeFetch` knows. Use it on your own log lines only. **Never use `sanitize` on a text that a user of
-  a multi-user application can see**: it is an oracle for the values of other users. `rememberSecretValue` and
-  `getResolvedSecretValues` belong to the same set. It is never emptied, also after a secret is replaced or deleted,
-  so every value stays in memory for the life of the process. When nothing in your application reads the set, turn it
-  off: `new SecretResolver({ …, rememberValues: false })` and `staticHttpCredential({ …, rememberValues: false })`.
+  `staticHttpCredential` sends, is added to a process-wide set (values shorter than 4 characters are skipped).
+  `sanitize(text)` replaces them in every spelling `safeFetch` knows. Use it on your own log lines only. **Never use
+  `sanitize` on a text that a user of a multi-user application can see**: it is an oracle for the values of other
+  users. `rememberSecretValue` and `getResolvedSecretValues` belong to the same set. It is never emptied, also after a
+  secret is replaced or deleted, so every value stays in memory for the life of the process. When nothing in your
+  application reads the set, turn it off: `new SecretResolver({ …, rememberValues: false })` and
+  `staticHttpCredential({ …, rememberValues: false })`.
   Only `false` turns it off. With it, `sanitize` and `getResolvedSecretValues` do not know those values, so a log line
   passed through `sanitize` keeps them; per-request redaction does not use the set and works either way. The switch
   is per resolver and per `staticHttpCredential`: one left at the default keeps adding values.

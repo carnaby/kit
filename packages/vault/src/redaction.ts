@@ -33,15 +33,19 @@ export function rememberSecretValue(value: string): void {
   }
 }
 
-/** A copy of the values remembered so far in this process (none from a resolver with `rememberValues: false`). */
+/**
+ * A copy of the values remembered so far in this process. A value kept out with `rememberValues: false` (a resolver or
+ * `staticHttpCredential`) is not in it, unless something else added it.
+ */
 export function getResolvedSecretValues(): readonly string[] {
   return [...redactionSet()];
 }
 
 /**
  * Replaces every remembered value in `text`, in every spelling `redactEcho` knows. For the operator's own logs only,
- * never for text shown to a user of a multi-user app: it would confirm a guess of another user's value. A value
- * opened by a resolver with `rememberValues: false` is not in the set, so it is left in `text`.
+ * never for text shown to a user of a multi-user app: it would confirm a guess of another user's value. A value kept
+ * out with `rememberValues: false` (a resolver or `staticHttpCredential`) is left in `text`, unless something else
+ * added it to the set.
  */
 export function sanitize(text: string): string {
   return redactEcho(text, getResolvedSecretValues());

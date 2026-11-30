@@ -1,9 +1,10 @@
 import { inspect } from 'node:util';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   getResolvedSecretValues,
   type HttpSecretBinding,
   isSecretError,
+  type ResolveOptions,
   rememberSecretValue,
   SECRET_ERROR_CODES,
   SecretBindingError,
@@ -486,6 +487,12 @@ describe('SecretResolver', () => {
         inner.checkHttpUse(ref, url, use),
     });
     expect(typeof wrap).toBe('function');
+    expectTypeOf<Parameters<SecretResolver<TestUse>['resolveForHttp']>>().toEqualTypeOf<
+      [string, string, TestUse, ResolveOptions]
+    >();
+    expectTypeOf<Parameters<SecretResolver<TestUse>['checkHttpUse']>>().toEqualTypeOf<
+      [string, string, TestUse, ResolveOptions]
+    >();
   });
 
   it('checks the binding before decrypting: a wrong target on an unreadable secret is a binding error', async () => {

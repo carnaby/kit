@@ -205,6 +205,18 @@ describe('vault credential providers', () => {
     });
     await loose(new URL('https://status.example/summary.json'), hopAt(0));
     expect(getResolvedSecretValues()).toContain('static-remembered-null-1');
+
+    // Explicit true remembers, and the choice is read once, when the provider is created.
+    const settings = {
+      ref: 'legacy-token',
+      value: 'static-remembered-true-1',
+      binding: MONITOR,
+      rememberValues: true,
+    };
+    const explicit = staticHttpCredential(settings);
+    settings.rememberValues = false;
+    await explicit(new URL('https://status.example/summary.json'), hopAt(0));
+    expect(getResolvedSecretValues()).toContain('static-remembered-true-1');
   });
 
   it('sends a value from outside the vault only inside its binding and remembers it', async () => {
@@ -436,8 +448,12 @@ describe('vault credential providers', () => {
     const vaultError = viaVault as SecretBindingError;
     expect(vaultError.ref).toBe('api-token');
     expect(vaultError.target).toBe('https://other.example/[REDACTED]');
-    expect(vaultError.message).not.toContain('wrapped-vault-value-1');
     expect(vaultError.allowed).toBe(`http · ${a.origin}/v1/ · header X-Api-Key`);
+    // The refusal the wrapper let through names the raw target: it must not survive as the cause.
+    expect(vaultError.cause).toBeUndefined();
+    expect(`${vaultError.message}\n${vaultError.stack}\n${JSON.stringify(vaultError)}`).not.toContain(
+      'wrapped-vault-value-1',
+    );
 
     const viaGuard = await rejection(
       safeFetch(
@@ -452,8 +468,29 @@ describe('vault credential providers', () => {
       ),
     );
     expect(viaGuard).toBeInstanceOf(SecretBindingError);
-    expect((viaGuard as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
-    expect((viaGuard as SecretBindingError).message).not.toContain('wrapped-sdk-key-0001');
+    const guardError = viaGuard as SecretBindingError;
+    expect(guardError.target).toBe('https://other.example/[REDACTED]');
+    expect(guardError.cause).toBeUndefined();
+    expect(`${guardError.message}\n${guardError.stack}\n${JSON.stringify(guardError)}`).not.toContain(
+      'wrapped-sdk-key-0001',
+    );
+  });
+
+  it('redacts a refusal that a non-async resolver throws synchronously', async () => {
+    const refuse = (_ref: string, url: string): never => {
+      throw new SecretBindingError('api-token', url, 'elsewhere');
+    };
+    const resolver = { resolveForHttp: refuse, checkHttpUse: refuse };
+    const echoed = new URL('https://other.example/sync-sent-value-1');
+    const hop = hopAt(1, (text) => text.replaceAll('sync-sent-value-1', '[REDACTED]'));
+
+    const vault = vaultHttpCredential({ resolver, ref: 'api-token', use: {} });
+    const vaultError = await rejection(Promise.resolve().then(() => vault(echoed, hop)));
+    expect((vaultError as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
+
+    const guard = vaultBindingGuard({ resolver, ref: 'api-token', use: {} });
+    const guardError = await rejection(Promise.resolve().then(() => guard(echoed, hop)));
+    expect((guardError as SecretBindingError).target).toBe('https://other.example/[REDACTED]');
   });
 
   it('still redacts per request with the process set turned off, and keeps every value out of it', async () => {

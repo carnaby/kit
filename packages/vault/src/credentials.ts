@@ -9,8 +9,8 @@ import type { SecretResolver } from './resolver.ts';
 /**
  * A vault secret for `safeFetch`: resolved and checked against its binding on every hop, never cached. A refused
  * target is redacted with the hop's redactor only (nothing without a hop). A wrapper given as `resolver` must pass the
- * fourth argument (`options`, with that redactor) on: the error is redacted here again, but the audit only gets what
- * the wrapper passed.
+ * fourth argument (`options`, with that redactor) on: a `SecretBindingError` the wrapper lets through is redacted here
+ * again, but the audit only gets what the wrapper passed.
  */
 export function vaultHttpCredential<U>(options: {
   resolver: Pick<SecretResolver<U>, 'resolveForHttp'>;
@@ -20,7 +20,7 @@ export function vaultHttpCredential<U>(options: {
   return (url, hop) => {
     const redact = hopRedactor(hop);
     return redactRefusal(
-      options.resolver.resolveForHttp(options.ref, url.href, options.use, { redact }),
+      () => options.resolver.resolveForHttp(options.ref, url.href, options.use, { redact }),
       redact,
     );
   };
@@ -68,8 +68,8 @@ export function staticHttpCredential(options: {
  * For clients that attach the credential themselves (an LLM SDK): checks the binding on every hop. The key the client
  * attaches is unknown to the hop's redactor unless the caller names it in `SafeFetchOptions.redactValues`;
  * `vaultSdkCredential` returns this guard together with that list. A wrapper given as `resolver` must pass the fourth
- * argument of `checkHttpUse` (`options`) on: the error is redacted here again, but the audit only gets what the
- * wrapper passed.
+ * argument of `checkHttpUse` (`options`) on: a `SecretBindingError` the wrapper lets through is redacted here again,
+ * but the audit only gets what the wrapper passed.
  */
 export function vaultBindingGuard<U>(options: {
   resolver: Pick<SecretResolver<U>, 'checkHttpUse'>;
@@ -79,7 +79,7 @@ export function vaultBindingGuard<U>(options: {
   return (url, hop) => {
     const redact = hopRedactor(hop);
     return redactRefusal(
-      options.resolver.checkHttpUse(options.ref, url.href, options.use, { redact }),
+      () => options.resolver.checkHttpUse(options.ref, url.href, options.use, { redact }),
       redact,
     );
   };
@@ -111,17 +111,18 @@ function hopRedactor(hop: HopContext | undefined): ((text: string) => string) | 
 }
 
 /**
- * The refused target redacted with the hop's redactor once more, in case a wrapper around the resolver dropped it.
- * Only this request's values are redacted, so it confirms no guess. When nothing changes (hop 0, an already redacted
+ * The target of a `SecretBindingError` the resolver call lets through, redacted with the hop's redactor once more, in
+ * case a wrapper around the resolver dropped it. The call runs inside, so a synchronous throw is covered too. Only
+ * this request's values are redacted, so it confirms no guess. When nothing changes (hop 0, an already redacted
  * target) the error is let through as it is; otherwise a new one replaces it, without the old one as its cause,
  * since that names the unredacted target.
  */
 async function redactRefusal<T>(
-  pending: Promise<T>,
+  call: () => Promise<T>,
   redact: ((text: string) => string) | undefined,
 ): Promise<T> {
   try {
-    return await pending;
+    return await call();
   } catch (error) {
     if (
       redact &&
