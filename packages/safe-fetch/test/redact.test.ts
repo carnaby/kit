@@ -459,18 +459,18 @@ describe('cost of echo redaction', () => {
         return '[' + token.repeat(Math.floor(size / token.length)) + '0]';
       };
       const long = (unit) => JSON.stringify(unit.repeat(Math.floor(size / (JSON.stringify(unit).length - 2))));
+      // Each body is built in its turn, so the heap holds one at a time and the limit measures the redaction.
       const shapes = {
-        backslashes: strings(bs.repeat(16) + 'abcdefgh'),
-        slashes: strings('a/b/c/d/e/f/g/h/'.replace(/\\//g, bs + '/')),
-        long: long('%2525252541+' + bs + bs + 'n'),
+        backslashes: () => strings(bs.repeat(16) + 'abcdefgh'),
+        slashes: () => strings('a/b/c/d/e/f/g/h/'.replace(/\\//g, bs + '/')),
+        long: () => long('%2525252541+' + bs + bs + 'n'),
         // One percent run of 5 MB, and dense short runs.
-        run: long('%41'),
-        percent: long('%41x'),
+        run: () => long('%41'),
+        percent: () => long('%41x'),
       };
-      for (const [name, text] of Object.entries(shapes)) {
+      for (const [name, build] of Object.entries(shapes)) {
+        const text = build();
         if (text.length < size * 0.95) throw new Error('short ' + name + ' ' + text.length);
-      }
-      for (const [name, text] of Object.entries(shapes)) {
         for (const value of ['user:pass/word', 'user_pass/word']) {
           const r = echoRedactor([value]);
           const json = r.jsonText(text);
@@ -531,7 +531,7 @@ describe('cost of echo redaction', () => {
       s.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => Buffer.from(run.replace(/%/g, ''), 'hex').toString('utf8'));
     let seed = 1130;
     const next = () => {
-      seed = (seed * 1103515245 + 12345) % 2147483648;
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
       return seed / 2147483648;
     };
     // biome-ignore format: a table of fragments reads better on a few lines
