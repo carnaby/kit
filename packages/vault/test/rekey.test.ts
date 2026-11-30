@@ -70,6 +70,17 @@ describe('rekeyRows', () => {
     });
   });
 
+  it('counts a row whose sealed value is not a string as not_openable and goes on', () => {
+    const first = sealRow(oldRing, { ref: 'first', binding: HTTP, value: 'secret-value-9' });
+    const blob = sealRow(oldRing, { ref: 'blob', binding: HTTP, value: 'secret-value-10' });
+    // A BLOB read back from a non-STRICT SQLite TEXT column comes back as bytes.
+    const odd = { ...blob, sealed: new TextEncoder().encode(blob.sealed) as unknown as string };
+
+    const result = rekeyRows([odd, first], newRing, aadFor);
+    expect(result.updated.map((u) => u.id)).toEqual([first.id]);
+    expect(result.unreadable).toEqual([{ id: blob.id, keyId: blob.keyId, reason: 'not_openable' }]);
+  });
+
   it('counts a row whose AAD cannot be built as bad_row and goes on', () => {
     const first = sealRow(oldRing, { ref: 'first', binding: HTTP, value: 'secret-value-4' });
     const last = sealRow(oldRing, { ref: 'last', binding: HTTP, value: 'secret-value-5' });

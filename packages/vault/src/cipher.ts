@@ -30,7 +30,11 @@ export function secretsKeyId(key: Buffer, label: string): string {
   return createHash('sha256').update(label).update(key).digest('hex').slice(0, 16);
 }
 
+/** Not openable for anything but a string: a store may hand back a BLOB or a null at run time. */
 function openWithKey(key: Buffer, sealed: string, aad: string): string | null {
+  if (typeof sealed !== 'string') {
+    return null;
+  }
   const parts = sealed.split('.');
   if (parts.length !== 4 || parts[0] !== SEALED_VERSION) {
     return null;
@@ -134,7 +138,7 @@ export class Keyring {
 }
 
 export function isV2Sealed(value: string): boolean {
-  return value.startsWith(`${SEALED_VERSION}.`);
+  return typeof value === 'string' && value.startsWith(`${SEALED_VERSION}.`);
 }
 
 export interface KeyringEnvOptions {

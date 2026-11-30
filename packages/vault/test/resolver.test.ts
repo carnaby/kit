@@ -197,6 +197,18 @@ describe('SecretResolver', () => {
     await expect(
       otherKey.checkHttpUse('monitor-token', 'https://status.example/x', USE, {}),
     ).rejects.toBeInstanceOf(SecretUnreadableError);
+    // A BLOB read back from a non-STRICT SQLite TEXT column, or any other non-string, is unreadable too.
+    for (const sealed of [new TextEncoder().encode(row.sealed), 42, null, undefined]) {
+      const odd = new SecretResolver({
+        store: memoryStore([{ ...row, sealed: sealed as unknown as string }]),
+        keyring,
+        aadFor,
+      });
+      await expect(
+        odd.resolveForHttp('monitor-token', 'https://status.example/x', USE, {}),
+        String(sealed),
+      ).rejects.toBeInstanceOf(SecretUnreadableError);
+    }
     const disabled = new SecretResolver({
       store: { ...memoryStore([row]), enabled: false },
       keyring,
