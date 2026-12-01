@@ -60,7 +60,9 @@ describe('echo redaction', () => {
   it('redacts a value with a quote and a backslash in its JSON-escaped form', () => {
     const value = 'ab"cd\\ef-token-123';
     expect(redactEcho('{"x":"ab\\"cd\\\\ef-token-123"}', [value])).toBe(`{"x":"${R}"}`);
-    expect(redactEcho('note: ab\\"CD\\\\ef-token-123 and \\u0061b\\"cd\\\\ef-token-123', [value])).toBe(R);
+    expect(redactEcho('note: ab\\"CD\\\\ef-token-123 and \\u0061b\\"cd\\\\ef-token-123', [value])).toBe(
+      `note: ${R} and ${R}`,
+    );
     expect(redactEcho('a \\\\"literal\\" b', [value])).toBe('a \\\\"literal\\" b');
   });
 
@@ -125,7 +127,7 @@ describe('echo redaction', () => {
 
   it('treats percent-escapes that are invalid UTF-8 as U+FFFD instead of throwing', () => {
     expect(redactEcho('x=%ff%fe and %E0%A4 tail', ['secret-value-1'])).toBe('x=%ff%fe and %E0%A4 tail');
-    expect(redactEcho('x=%ff secret%2Dvalue-1', ['secret-value-1'])).toBe(R);
+    expect(redactEcho('x=%ff secret%2Dvalue-1', ['secret-value-1'])).toBe(`x=%ff ${R}`);
   });
 
   it('redacts response headers, drops the listed ones and keeps each Set-Cookie separate', () => {
@@ -144,7 +146,7 @@ describe('echo redaction', () => {
     const value = 'value-\u00e9\u00e8\u00e0-42';
     // Every byte as %XX, so it is none of the forms replaced in place and only decoding finds it.
     const once = Buffer.from(value, 'utf8').toString('hex').replace(/../g, '%$&');
-    expect(redactEcho(`x ${once} y`, [value])).toBe(R);
+    expect(redactEcho(`x ${once} y`, [value])).toBe(`x ${R} y`);
   });
 
   it('replaces a value in place next to letters whose lowercase is longer', () => {
@@ -161,10 +163,52 @@ describe('echo redaction', () => {
     expect(redactEcho('zzab-1234567 tail', ['zzab-1234567890', 'ab-1234567'])).toBe(`zz${R} tail`);
   });
 
+  it('replaces an encoded echo that overlaps a plain one whole, not only the plain part', () => {
+    const bs = String.fromCharCode(92);
+    // The encoded echo ends with the "tok" the plain echo starts with.
+    expect(redactEcho('tok_Secret/Key%3D99_tok_Secret/Key=99_tok', ['tok_Secret/Key=99_tok'])).toBe(R);
+    // A shorter value that starts a longer one: replacing it alone would cut the longer one's encoded echo.
+    const values = ['org_1234', 'org_1234_super/secret=key_9999'];
+    expect(redactEcho('error: org_1234_super/secret%3Dkey_9999 end', values)).toBe(`error: ${R} end`);
+    expect(redactEcho(`error: org_1234_super${bs}/secret${bs}u003dkey_9999 end`, values)).toBe(
+      `error: ${R} end`,
+    );
+    const json = echoRedactor(values).jsonText(
+      JSON.stringify({
+        dump: JSON.stringify({ auth: 'org_1234_super/secret=key_9999' }).replaceAll('/', `${bs}/`),
+      }),
+    );
+    expect(json).not.toContain('super');
+    expect(JSON.parse(json ?? '')).toEqual({ dump: expect.stringContaining(R) });
+  });
+
+  it('replaces an echo found in each decoded spelling in place', () => {
+    const bs = String.fromCharCode(92);
+    // Percent-decoded, JSON-unescaped, and both: a URL with "/" raw in JSON that escapes "/".
+    expect(redactEcho('k=sk%5Flive%2Fab x', ['sk_live/ab'])).toBe(`k=${R} x`);
+    expect(redactEcho(`k="sk_live${bs}/ab" x`, ['sk_live/ab'])).toBe(`k="${R}" x`);
+    expect(redactEcho(`k=sk_live${bs}/a%62 x`, ['sk_live/ab'])).toBe(`k=${R} x`);
+  });
+
+  it('replaces only the percent escapes of an echo, not the rest of their run', () => {
+    expect(redactEcho('x=%41%42%43%44%45%46%47%48%49%4A y', ['BCDEFGHI'])).toBe(`x=%41${R}%4A y`);
+    // A run with a letter outside ASCII is decoded as one piece of UTF-8, and replaced as one.
+    expect(redactEcho('x=%C3%A9%42%43%44%45%46%47%48%49 y', ['BCDEFGHI'])).toBe(`x=${R} y`);
+  });
+
+  it('replaces runs of overlapping values as one', () => {
+    expect(redactEcho('xab-cd tail', ['xab-cd', 'ab', '-c'])).toBe(`${R} tail`);
+  });
+
+  it('matches letters outside ASCII that fold into ASCII', () => {
+    // The Kelvin sign is a capital K.
+    expect(redactEcho(`${String.fromCharCode(0x212a)}EY-12345 tail`, ['key-12345'])).toBe(`${R} tail`);
+  });
+
   it('catches a value JSON-escaped once in text, but not twice', () => {
     const value = 'nested/tok+en=1';
     const once = JSON.stringify({ k: value }).replace('/', '\\/').replace('+', '\\u002b');
-    expect(redactEcho(`body ${once}`, [value])).toBe(R);
+    expect(redactEcho(`body ${once}`, [value])).toBe(`body {"k":"${R}"}`);
     // Outside the bound: documented in the README and in redact-contract.test.ts.
     const twice = `body ${JSON.stringify(once)}`;
     expect(redactEcho(twice, [value])).toBe(twice);
@@ -321,12 +365,26 @@ describe('redaction of JSON text', () => {
     const value = 'nested/tok+en=1';
     // "/" is escaped too, as PHP does, so neither level spells the value literally.
     const inner = JSON.stringify({ k: value }).replace('/', '\\/');
-    expect(echoRedactor([value]).jsonText(`[${JSON.stringify(inner)},7]`)).toBe(`["${R}",7]`);
+    expect(echoRedactor([value]).jsonText(`[${JSON.stringify(inner)},7]`)).toBe(
+      `[${JSON.stringify(JSON.stringify({ k: R }))},7]`,
+    );
   });
 
   it('catches a value with a backslash written into a JSON string unescaped and partly percent-encoded', () => {
     // The raw token percent-decoded is the value; the string it stands for (with a line feed) is not.
     expect(echoRedactor(['k\\nA-12345678']).jsonText('["k\\n%41-12345678",7]')).toBe(`["${R}",7]`);
+  });
+
+  it('writes a string token back whole when a spelling is left after the plain ones are replaced', () => {
+    const value = 'nested/tok+en=1';
+    const base64 = Buffer.from(value).toString('base64');
+    const out = echoRedactor([value]).jsonText(JSON.stringify([`key ${value} and ${base64}`, 7]));
+    expect(out).toBe(`["${R}",7]`);
+    // A value the server wrote with "\/" unescaped: the string it stands for spells another text, so it goes whole.
+    const bs = String.fromCharCode(92);
+    expect(echoRedactor([`tok${bs}/12345678`]).jsonText(`["bad key tok${bs}/12345678",7]`)).toBe(
+      `["${R}",7]`,
+    );
   });
 
   it('catches a value with a backslash written into a JSON string unescaped, and keeps the JSON valid', () => {
@@ -411,7 +469,7 @@ describe('cost of echo redaction', () => {
     }
   });
 
-  it('costs the same for a repetitive value as for a random one of the same length', () => {
+  it('costs no more for a repetitive value than for a random one of the same length', () => {
     // A substring search costs about body × value for a value like "ab" + "a" × 2046 against a run of "a": 2.3 s for
     // 1 MB, and 33 s with a tail that makes every decoding a new string. Compared with itself, not with a clock.
     const next = random(1201);
@@ -428,8 +486,8 @@ describe('cost of echo redaction', () => {
         expect(redactor.jsonText(body)).toBe(body);
         expect(redactor.contains(`x${body}`)).toBe(false);
       };
-      const baseline = fastest(run(plain));
-      expect(fastest(run(shaped)), name).toBeLessThan(3 * baseline + 30);
+      const [repetitive, baseline] = fastestPair(run(shaped), run(plain));
+      expect(repetitive, name).toBeLessThan(3 * baseline + 30);
     }
   }, 120_000);
 
@@ -589,6 +647,71 @@ describe('cost of echo redaction', () => {
     expect(echoRedactor(['12345678901']).jsonText('[1.2345678901999999999e30,7]')).toBe(`["${R}",7]`);
     expect(echoRedactor(['1234500']).jsonText('[1.23456e7,1.2345e6]')).toBe(`[1.23456e7,"${R}"]`);
   });
+
+  /** The fastest of three runs of each, interleaved, so a change of load hits both sides alike. */
+  function fastestPair(a: () => void, b: () => void): [number, number] {
+    let bestA = Number.POSITIVE_INFINITY;
+    let bestB = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < 3; i += 1) {
+      let start = performance.now();
+      a();
+      bestA = Math.min(bestA, performance.now() - start);
+      start = performance.now();
+      b();
+      bestB = Math.min(bestB, performance.now() - start);
+    }
+    return [bestA, bestB];
+  }
+
+  it('searches and builds for many values that branch at one place as for random ones', () => {
+    // A node's children in a list cost text × branching: 2,000 values "a" + their own letter + "bc" against a run of
+    // "a" took 0.9 s for 200 kB, and 20,000 values each with their own first letter took 2 s to build.
+    const next = random(1202);
+    const ascii = (length: number) =>
+      Array.from({ length }, () => String.fromCharCode(97 + Math.floor(next() * 26))).join('');
+    const branching = Array.from({ length: 2000 }, (_, i) => `a${String.fromCharCode(0x4e00 + i)}bc`);
+    const plain = Array.from({ length: 2000 }, () => ascii(4));
+    const text = 'a'.repeat(200_000);
+    const [wide, narrow] = fastestPair(
+      () => expect(echoRedactor(branching).contains(text)).toBe(false),
+      () => expect(echoRedactor(plain).contains(text)).toBe(false),
+    );
+    expect(wide).toBeLessThan(3 * narrow + 30);
+    const firsts = Array.from({ length: 20_000 }, (_, i) => `${String.fromCharCode(0x4e00 + i)}${ascii(3)}`);
+    const randoms = Array.from({ length: 20_000 }, () => ascii(4));
+    const [own, shared] = fastestPair(
+      () => echoRedactor(firsts),
+      () => echoRedactor(randoms),
+    );
+    expect(own).toBeLessThan(3 * shared + 30);
+  }, 60_000);
+
+  it('builds the redaction for a list of values once while the list stays the same', () => {
+    const values = Array.from({ length: 50 }, (_, i) => `sk_live_${i}_abcdefghijklmnop`);
+    redactEcho('first line', values);
+    const from = vi.spyOn(Buffer, 'from');
+    try {
+      // A new array with the same strings, as a caller that copies its set each time passes.
+      expect(redactEcho('a line with sk_live_7_abcdefghijklmnop', [...values])).toBe(`a line with ${R}`);
+      expect(from).not.toHaveBeenCalled();
+    } finally {
+      from.mockRestore();
+    }
+  });
+
+  it('checks a number against many long digits-only values in time that does not grow with their number', () => {
+    // Each number was compared with every value's digits: 200 values of 4,096 digits took 2.9 s for 5 MB.
+    const values = (count: number) =>
+      Array.from({ length: count }, (_, i) => `${'1'.repeat(4085)}2${10_000 + i}`);
+    const one = echoRedactor(values(1));
+    const many = echoRedactor(values(200));
+    const text = `[${Array.from({ length: 200 }, () => `${'1'.repeat(4500)}e5000`).join(',')}]`;
+    const [few, lots] = fastestPair(
+      () => expect(one.jsonText(text)).toBe(text),
+      () => expect(many.jsonText(text)).toBe(text),
+    );
+    expect(lots).toBeLessThan(3 * few + 30);
+  }, 60_000);
 
   it('builds a redactor for tens of thousands of values', () => {
     const values = Array.from({ length: 60_000 }, (_, i) => `remembered-value-${i}`);

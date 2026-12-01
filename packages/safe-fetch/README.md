@@ -202,7 +202,8 @@ return it in any form it likes. Whoever connects an API that echoes its key is r
 The values a request sent are redacted from the response (headers, status text and body) in a bounded set of
 spellings:
 
-- as they are, in any case (letter by letter: `ß` is not `ss`);
+- as they are, in any case, letter by letter (`ß` is not `ss`, and letters outside the Basic Multilingual Plane, such
+  as Deseret, are compared as they are);
 - URL-encoded once, with `+` read as a space, whichever characters the encoder left raw;
 - JSON-escaped once, including `\uXXXX` and `\/`;
 - URL-encoded inside JSON-escaped text (a URL with an encoded key, in JSON);
@@ -214,7 +215,9 @@ Inside a string of a JSON body, the string is decoded first, so JSON carried in 
 Not redacted: a value encoded twice or more (URL-encoded twice, URL-encoded JSON with escapes, JSON escaped twice in
 plain text, JSON three levels deep in a JSON body), a digits-only value written as a number inside a string
 (`"1.23e20"`), a partial echo (the last four characters, say) and any other transformation (a hash, hex, a value
-split across fields). The tests in
+split across fields). An error body larger than 64 kB (see "Limits") is cut before it is redacted, so it is no longer
+JSON and gets only the text spellings: JSON inside a JSON string and number spellings are not caught there.
+The tests in
 [`redact-contract.test.ts`](https://github.com/carnaby/kit/blob/main/packages/safe-fetch/test/redact-contract.test.ts)
 list both sides of this boundary.
 
@@ -227,14 +230,16 @@ text after that (a value that is itself JSON echoed as structure, or one spread 
 tokens escaped or not), what the token pass produced gets plain-text redaction on top, so redaction wins over
 validity. Such a value is found when the server writes the structure as the value has it; with other whitespace
 between the tokens, or a number written another way, it is not. Any other body gets plain-text redaction; a body
-with nothing echoed goes out as it arrived. Plain-text redaction replaces the plain spellings of a value in place and
-keeps the rest readable; a string with an echo in no plain spelling, or that still holds another spelling after
-that, is replaced whole.
+with nothing echoed goes out as it arrived. Plain-text redaction replaces each echo in place, in any of the spellings
+above except base64, and keeps the rest readable; a string that still holds a spelling after that is replaced whole.
 
 Redaction runs on the main thread, without a parse tree and without recursion. Every search is one pass of one
 automaton over all values (Aho–Corasick), so its time and memory grow with the size of the body only, whatever the
-values look like: a repetitive value such as `"ab" + "a".repeat(2046)` costs what a random one does. On a fast machine
-a typical 5 MB body takes about 0.05 to 0.2 s. The costliest shapes we know (many short strings, or one long one,
+values look like or how many there are: a repetitive value such as `"ab" + "a".repeat(2046)` costs what a random one
+does. Building it costs time and memory in proportion to the total length of the values, about 150 bytes per
+character: a few keys take well under a millisecond, 300 values of 4 kB about 2.5 s and 180 MB. `redactEcho` keeps the
+last one it built and reuses it while it is passed the same strings. On a fast machine a typical 5 MB body takes
+about 0.05 to 0.2 s. The costliest shapes we know (many short strings, or one long one,
 full of JSON and percent escapes) take about 0.35 s for 5 MB, JSON or not, with an echo or without. Their memory is
 mostly garbage the engine collects when it must: they complete in a 64 MB heap (`--max-old-space-size=64`), and with
 an unconstrained heap the process can grow by up to about 400 MB while such bodies, with an echo, follow one another.
@@ -291,13 +296,14 @@ console.log(response.status, finalUrl);
   `timeoutMs` sets one. Use it for downloads and server-sent events, with credentials you do not mind in the stream.
 
 A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
-64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut, so a value cut in half at
-the limit is still caught in every spelling listed under "What is redacted". A larger error body is cut, not
-`too_large`, and its `content-length` is not compared with the limit. If reading it fails for any reason other than an abort of
-your own signal (it runs out of time: the 10 s default, your `timeoutMs` or an `AbortSignal.timeout` of yours; the
-connection drops; the body does not decode),
-you still get the response with its status and redacted headers and an **empty** body; nothing already read is
-returned. Any other abort of your own signal ends in `aborted`.
+64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut. A body that fits in the limit
+plus a slack of 16 bytes per byte of the longest value is redacted whole, as JSON when it is JSON, and then cut; a
+longer one is cut there and redacted as text, so a value cut in half at the limit is still caught in the text
+spellings. A larger error body is cut, not `too_large`, and its `content-length` is not compared with the limit. If
+reading it fails for any reason other than an abort of your own signal (it runs out of time: the 10 s default, your
+`timeoutMs` or an `AbortSignal.timeout` of yours; the connection drops; the body does not decode), you still get the
+response with its status and redacted headers and an **empty** body; nothing already read is returned. Any other abort
+of your own signal ends in `aborted`.
 
 The address checks, redirect rules, error rewriting and header redaction are the same in both modes. The response is a
 new global `Response`; `content-length`, `content-encoding` and `transfer-encoding` are dropped, because the body is

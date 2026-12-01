@@ -34,36 +34,38 @@ function fold(): Uint16Array {
   return table;
 }
 
-/** A growable Int32Array. */
-class Ints {
-  data = new Int32Array(64);
-  push(at: number, value: number): void {
-    if (at >= this.data.length) {
-      const grown = new Int32Array(this.data.length * 2);
-      grown.set(this.data);
-      this.data = grown;
-    }
-    this.data[at] = value;
-  }
+/** Typed arrays that grow by doubling, for the trie while it is built. */
+function grown<T extends Int32Array | Uint16Array | Uint8Array>(array: T, need: number): T {
+  if (need <= array.length) return array;
+  let length = array.length;
+  while (length < need) length *= 2;
+  const bigger = new (array.constructor as new (length: number) => T)(length);
+  bigger.set(array);
+  return bigger;
+}
+
+/** A 32-bit mix of a node and a unit, for the edge table (murmur3's finaliser). */
+function mix(node: number, unit: number): number {
+  let h = Math.imul(node ^ Math.imul(unit, 0x9e3779b1), 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
 }
 
 /**
  * Aho–Corasick over a set of needles, compared after `fold`. A search is one pass over the text whatever the needles
  * look like: a substring search per needle costs about text × needle for a repetitive needle ("ab" + "a" × 2046
- * against a run of "a"). The trie is kept in typed arrays (children as sibling lists), so tens of thousands of needles
- * cost memory in proportion to their length and nothing per node beyond that.
+ * against a run of "a"). Every edge is in one open-addressing table keyed by its parent and unit (the root's ASCII
+ * edges in a direct table), so a step costs the same however many children a node has; failure links are set in
+ * order of depth. Building costs time and about 30 bytes per character of the needles, so it grows with their total
+ * length, not faster.
  */
 class Automaton {
-  /** The class of each folded unit that some needle has, from 1; 0 for any other. */
-  readonly #ascii = new Uint16Array(128);
-  readonly #wide = new Map<number, number>();
-  /** The class of each ASCII unit as it is, before folding: most text is ASCII, and this skips a lookup. */
-  readonly #byAscii = new Uint16Array(128);
-  /** The child of the root for each class; 0 when there is none (the root is node 0, never a child). */
-  readonly #rootChild: Int32Array;
-  readonly #firstChild: Int32Array;
-  readonly #nextSibling: Int32Array;
-  readonly #key: Int32Array;
+  readonly #rootAscii = new Int32Array(128);
+  /** The edge table: a child per slot, 0 for an empty one; the edge into a child is (`#parent`, `#unit`). */
+  #slots = new Int32Array(16);
+  #parent = new Int32Array(64);
+  #unit = new Uint16Array(64);
   readonly #fail: Int32Array;
   /** The length of the longest needle that ends at this node (as a suffix of its path); 0 for none. */
   readonly #out: Int32Array;
@@ -72,110 +74,109 @@ class Automaton {
 
   constructor(needles: readonly string[]) {
     const f = fold();
-    let classes = 0;
-    const classOf = (unit: number): number => {
-      const folded = f[unit] as number;
-      if (folded < 128) {
-        if (this.#ascii[folded] === 0) this.#ascii[folded] = ++classes;
-        return this.#ascii[folded] as number;
-      }
-      let c = this.#wide.get(folded);
-      if (c === undefined) {
-        c = ++classes;
-        this.#wide.set(folded, c);
-      }
-      return c;
-    };
-    const firstChild = new Ints();
-    const nextSibling = new Ints();
-    const key = new Ints();
-    const ends = new Ints();
     let nodes = 1;
-    firstChild.push(0, 0);
-    nextSibling.push(0, 0);
-    key.push(0, 0);
-    ends.push(0, 0);
+    let edges = 0;
+    let depth = new Int32Array(64);
+    let ends = new Uint8Array(64);
     let shortest = Number.POSITIVE_INFINITY;
+    let longest = 0;
     for (const needle of needles) {
       if (needle.length === 0) continue;
       shortest = Math.min(shortest, needle.length);
+      longest = Math.max(longest, needle.length);
       let node = 0;
       for (let i = 0; i < needle.length; i += 1) {
-        const c = classOf(needle.charCodeAt(i));
-        let child = firstChild.data[node] as number;
-        while (child !== 0 && key.data[child] !== c) child = nextSibling.data[child] as number;
+        const unit = f[needle.charCodeAt(i)] as number;
+        let child = this.#child(node, unit);
         if (child === 0) {
           child = nodes;
           nodes += 1;
-          key.push(child, c);
-          firstChild.push(child, 0);
-          nextSibling.push(child, firstChild.data[node] as number);
-          ends.push(child, 0);
-          firstChild.data[node] = child;
+          this.#parent = grown(this.#parent, nodes);
+          this.#unit = grown(this.#unit, nodes);
+          depth = grown(depth, nodes);
+          ends = grown(ends, nodes);
+          this.#parent[child] = node;
+          this.#unit[child] = unit;
+          depth[child] = (depth[node] as number) + 1;
+          if (node === 0 && unit < 128) {
+            this.#rootAscii[unit] = child;
+          } else {
+            edges += 1;
+            if (2 * edges > this.#slots.length) this.#rehash(this.#slots.length * 2);
+            this.#place(child);
+          }
         }
         node = child;
       }
-      ends.data[node] = needle.length;
+      ends[node] = 1;
     }
     this.shortest = shortest;
-    for (let unit = 0; unit < 128; unit += 1) this.#byAscii[unit] = this.#ascii[f[unit] as number] as number;
-    this.#firstChild = firstChild.data;
-    this.#nextSibling = nextSibling.data;
-    this.#key = key.data;
-    this.#rootChild = new Int32Array(classes + 1);
-    for (let child = this.#firstChild[0] as number; child !== 0; child = this.#nextSibling[child] as number) {
-      this.#rootChild[this.#key[child] as number] = child;
+    // Nodes in order of depth (a counting sort), so each node's failure link is set before its children's.
+    const counts = new Int32Array(longest + 2);
+    for (let node = 1; node < nodes; node += 1) {
+      const d = (depth[node] as number) + 1;
+      counts[d] = (counts[d] as number) + 1;
     }
-    // Failure links and outputs, breadth first: a node's failure link is shallower, so it is done before the node.
+    for (let d = 1; d < counts.length; d += 1) counts[d] = (counts[d] as number) + (counts[d - 1] as number);
+    const order = new Int32Array(nodes);
+    for (let node = 1; node < nodes; node += 1) {
+      const d = depth[node] as number;
+      order[counts[d] as number] = node;
+      counts[d] = (counts[d] as number) + 1;
+    }
     this.#fail = new Int32Array(nodes);
     this.#out = new Int32Array(nodes);
-    const queue = new Int32Array(nodes);
-    let head = 0;
-    let tail = 0;
-    for (let child = this.#firstChild[0] as number; child !== 0; child = this.#nextSibling[child] as number) {
-      this.#out[child] = ends.data[child] as number;
-      queue[tail++] = child;
-    }
-    while (head < tail) {
-      const node = queue[head++] as number;
-      for (
-        let child = this.#firstChild[node] as number;
-        child !== 0;
-        child = this.#nextSibling[child] as number
-      ) {
-        const target = this.#step(this.#fail[node] as number, this.#key[child] as number);
-        this.#fail[child] = target;
-        this.#out[child] = (ends.data[child] as number) || (this.#out[target] as number);
-        queue[tail++] = child;
-      }
+    for (let k = 0; k < nodes - 1; k += 1) {
+      const node = order[k] as number;
+      const parent = this.#parent[node] as number;
+      const fail = parent === 0 ? 0 : this.#step(this.#fail[parent] as number, this.#unit[node] as number);
+      this.#fail[node] = fail;
+      this.#out[node] = ends[node] === 1 ? (depth[node] as number) : (this.#out[fail] as number);
     }
   }
 
-  /** The node after reading class `c` at `node`, following failure links; the root when no needle goes on. */
-  #step(node: number, c: number): number {
+  #place(child: number): void {
+    const mask = this.#slots.length - 1;
+    let slot = mix(this.#parent[child] as number, this.#unit[child] as number) & mask;
+    while (this.#slots[slot] !== 0) slot = (slot + 1) & mask;
+    this.#slots[slot] = child;
+  }
+
+  #rehash(size: number): void {
+    const old = this.#slots;
+    this.#slots = new Int32Array(size);
+    for (const child of old) if (child !== 0) this.#place(child);
+  }
+
+  /** The child of `node` along `unit`; 0 when there is none. */
+  #child(node: number, unit: number): number {
+    if (node === 0 && unit < 128) return this.#rootAscii[unit] as number;
+    const mask = this.#slots.length - 1;
+    let slot = mix(node, unit) & mask;
+    for (;;) {
+      const child = this.#slots[slot] as number;
+      if (child === 0 || (this.#parent[child] === node && this.#unit[child] === unit)) return child;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  /** The node after reading `unit` at `node`, following failure links; the root when no needle goes on. */
+  #step(node: number, unit: number): number {
     let at = node;
     for (;;) {
-      if (at === 0) return this.#rootChild[c] as number;
-      let child = this.#firstChild[at] as number;
-      while (child !== 0 && this.#key[child] !== c) child = this.#nextSibling[child] as number;
-      if (child !== 0) return child;
+      const child = this.#child(at, unit);
+      if (child !== 0 || at === 0) return child;
       at = this.#fail[at] as number;
     }
-  }
-
-  #classOf(unit: number): number {
-    if (unit < 128) return this.#byAscii[unit] as number;
-    const folded = (foldTable as Uint16Array)[unit] as number;
-    return folded < 128 ? (this.#ascii[folded] as number) : (this.#wide.get(folded) ?? 0);
   }
 
   /** Whether `s` holds any needle. */
   find(s: string): boolean {
     if (s.length < this.shortest) return false;
+    const f = foldTable as Uint16Array;
     let node = 0;
     for (let i = 0; i < s.length; i += 1) {
-      const c = this.#classOf(s.charCodeAt(i));
-      node = c === 0 ? 0 : this.#step(node, c);
+      node = this.#step(node, f[s.charCodeAt(i)] as number);
       if (this.#out[node] !== 0) return true;
     }
     return false;
@@ -188,10 +189,10 @@ class Automaton {
   spans(s: string): number[] {
     const spans: number[] = [];
     if (s.length < this.shortest) return spans;
+    const f = foldTable as Uint16Array;
     let node = 0;
     for (let i = 0; i < s.length; i += 1) {
-      const c = this.#classOf(s.charCodeAt(i));
-      node = c === 0 ? 0 : this.#step(node, c);
+      node = this.#step(node, f[s.charCodeAt(i)] as number);
       const length = this.#out[node] as number;
       if (length === 0) continue;
       let start = i + 1 - length;
@@ -226,23 +227,72 @@ interface Matcher {
    * redaction. Built on the first echo.
    */
   forms(): Automaton;
-  /** Each needle made of digits only, as its digits before its trailing zeros and the number of those zeros. */
-  digits: { head: string; zeros: number }[];
+  /** The needles made of digits only, for numbers whose trailing zeros are not written out; null when there is none. */
+  digits: DigitHeads | null;
+}
+
+/**
+ * Digits-only needles, each split into its digits before its trailing zeros (its head) and the number of those
+ * zeros, in a trie of the heads read backwards: whether a run of digits ends with a head that wants no more zeros
+ * than there are costs at most one step per digit, however many needles there are.
+ */
+class DigitHeads {
+  /** Ten children per node, by digit; 0 for none. */
+  #children = new Int32Array(10 * 64);
+  /** The fewest trailing zeros a head ending at this node wants; -1 for no head. */
+  #zeros = new Int32Array(64).fill(-1);
+  #nodes = 1;
+
+  add(needle: string): void {
+    let end = needle.length;
+    while (end > 0 && needle.charCodeAt(end - 1) === 0x30) end -= 1;
+    const zeros = needle.length - end;
+    let node = 0;
+    for (let i = end - 1; i >= 0; i -= 1) {
+      const slot = 10 * node + needle.charCodeAt(i) - 0x30;
+      let child = this.#children[slot] as number;
+      if (child === 0) {
+        child = this.#nodes;
+        this.#nodes += 1;
+        this.#children = grown(this.#children, 10 * this.#nodes);
+        if (this.#nodes > this.#zeros.length) {
+          const bigger = new Int32Array(2 * this.#zeros.length).fill(-1);
+          bigger.set(this.#zeros);
+          this.#zeros = bigger;
+        }
+        this.#children[slot] = child;
+      }
+      node = child;
+    }
+    const known = this.#zeros[node] as number;
+    this.#zeros[node] = known === -1 ? zeros : Math.min(known, zeros);
+  }
+
+  /** Whether `significant` (digits, the last one not zero) followed by `zeros` zeros holds a needle there. */
+  endsWith(significant: string, zeros: number): boolean {
+    let node = 0;
+    for (let i = significant.length; ; i -= 1) {
+      const wanted = this.#zeros[node] as number;
+      if (wanted !== -1 && wanted <= zeros) return true;
+      if (i === 0) return false;
+      node = this.#children[10 * node + significant.charCodeAt(i - 1) - 0x30] as number;
+      if (node === 0) return false;
+    }
+  }
 }
 
 function matcher(values: readonly string[]): Matcher {
   const needles: string[] = [];
-  const digits: Matcher['digits'] = [];
+  let digits: DigitHeads | null = null;
   for (const v of values) {
     needles.push(v, ...base64Cores(v));
     if (/^\d+$/.test(v)) {
+      digits ??= new DigitHeads();
+      digits.add(v);
       const significant = v.replace(/^0+/, '');
-      const own = significant.length >= MIN_NUMERIC_NEEDLE ? [v, significant] : [v];
-      needles.push(...own.slice(1));
-      for (const n of own) {
-        let end = n.length;
-        while (end > 0 && n.charCodeAt(end - 1) === 0x30) end -= 1;
-        digits.push({ head: n.slice(0, end), zeros: n.length - end });
+      if (significant.length >= MIN_NUMERIC_NEEDLE && significant !== v) {
+        needles.push(significant);
+        digits.add(significant);
       }
     }
   }
@@ -282,6 +332,12 @@ const SHORT_RUN = 64;
 
 const isHex = (c: number): boolean =>
   (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
+/** Whether four hex digits start at `at` (past the end of `s` is not a digit). */
+const hex4 = (s: string, at: number): boolean =>
+  isHex(s.charCodeAt(at)) &&
+  isHex(s.charCodeAt(at + 1)) &&
+  isHex(s.charCodeAt(at + 2)) &&
+  isHex(s.charCodeAt(at + 3));
 /** The value of the hex digit at `at`, which `isHex` accepted. */
 const hexValue = (s: string, at: number): number => {
   const c = s.charCodeAt(at);
@@ -311,8 +367,61 @@ class Pieces {
   }
 }
 
+/**
+ * Where the characters of a decoded string came from, as runs: a copied run maps one for one, and every character an
+ * escape (or a run of percent escapes) made maps to the whole escape. Recorded only when asked for, to place an echo
+ * found in a decoded spelling back in the text.
+ */
+class Origins {
+  /** Where each run starts in the decoded string and in the original. */
+  readonly #at: number[] = [];
+  readonly #from: number[] = [];
+  /** Where a decoded run ends in the original; -1 for a copied run. */
+  readonly #to: number[] = [];
+  #length = 0;
+
+  copy(from: number, length: number): void {
+    if (length === 0) return;
+    this.#at.push(this.#length);
+    this.#from.push(from);
+    this.#to.push(-1);
+    this.#length += length;
+  }
+
+  decoded(from: number, to: number, length: number): void {
+    if (length === 0) return;
+    this.#at.push(this.#length);
+    this.#from.push(from);
+    this.#to.push(to);
+    this.#length += length;
+  }
+
+  /** The part of the original that characters `start` to `end` of the decoded string came from. */
+  range(start: number, end: number): [number, number] {
+    const first = this.#run(start);
+    const lastRun = this.#run(end - 1);
+    const from = this.#from[first] as number;
+    const begin = this.#to[first] === -1 ? from + start - (this.#at[first] as number) : from;
+    const to = this.#to[lastRun] as number;
+    const finish = to === -1 ? (this.#from[lastRun] as number) + end - (this.#at[lastRun] as number) : to;
+    return [begin, finish];
+  }
+
+  /** The run that holds character `k` of the decoded string. */
+  #run(k: number): number {
+    let low = 0;
+    let high = this.#at.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if ((this.#at[middle] as number) <= k) low = middle;
+      else high = middle - 1;
+    }
+    return low;
+  }
+}
+
 /** Decodes every run of %XX, leaving malformed escapes as they are; invalid UTF-8 becomes U+FFFD. */
-function percentDecode(s: string): string {
+function percentDecode(s: string, origins?: Origins): string {
   let at = s.indexOf('%');
   const out = new Pieces();
   let last = 0;
@@ -329,29 +438,35 @@ function percentDecode(s: string): string {
       continue;
     }
     out.push(s.slice(last, at));
+    origins?.copy(last, at - last);
     if (ascii && end - at <= 3 * SHORT_RUN) {
       let run = '';
       for (let k = at; k < end; k += 3)
         run += String.fromCharCode(hexValue(s, k + 1) * 16 + hexValue(s, k + 2));
       out.push(run);
+      // One character for each escape: placed back escape by escape.
+      if (origins) for (let k = at; k < end; k += 3) origins.decoded(k, k + 3, 1);
     } else {
       // Straight into one Buffer: no copy of the run without its "%" signs, which for a run of megabytes alone
       // needed more heap than the output.
       const bytes = Buffer.allocUnsafe((end - at) / 3);
       for (let k = at, b = 0; k < end; k += 3, b += 1)
         bytes[b] = hexValue(s, k + 1) * 16 + hexValue(s, k + 2);
-      out.push(bytes.toString('utf8'));
+      const run = bytes.toString('utf8');
+      out.push(run);
+      origins?.decoded(at, end, run.length);
     }
     last = end;
     at = s.indexOf('%', end);
   }
   if (last === 0) return s;
   out.push(s.slice(last));
+  origins?.copy(last, s.length - last);
   return out.end();
 }
 
 /** One pass over every JSON escape, so `\\"` is a backslash followed by a quote, not an escaped quote. */
-function unescapeJson(s: string): string {
+function unescapeJson(s: string, origins?: Origins): string {
   let at = s.indexOf('\\');
   const out = new Pieces();
   let last = 0;
@@ -359,7 +474,7 @@ function unescapeJson(s: string): string {
     let decoded: string | undefined;
     let length = 2;
     if (s.charCodeAt(at + 1) === 0x75) {
-      if ([2, 3, 4, 5].every((k) => isHex(s.charCodeAt(at + k)))) {
+      if (hex4(s, at + 2)) {
         decoded = String.fromCharCode(Number.parseInt(s.slice(at + 2, at + 6), 16));
         length = 6;
       }
@@ -373,11 +488,14 @@ function unescapeJson(s: string): string {
     }
     out.push(s.slice(last, at));
     out.push(decoded);
+    origins?.copy(last, at - last);
+    origins?.decoded(at, at + length, 1);
     last = at + length;
     at = s.indexOf('\\', last);
   }
   if (last === 0) return s;
   out.push(s.slice(last));
+  origins?.copy(last, s.length - last);
   return out.end();
 }
 
@@ -432,10 +550,10 @@ function numberContains(m: Matcher, source: string, int: string, frac: string, e
   // The integer is `significant` and then `zeros` zeros, which are not written out: for 1e9999 against a long value
   // that was thousands of characters for every such number. A needle is either inside `significant`, or it ends in
   // the zeros: then, as `significant` ends with a digit that is not zero, the needle's digits before its own trailing
-  // zeros end where `significant` ends (for a needle of zeros only, the empty head ends there too).
+  // zeros end where `significant` ends and its zeros fit (`DigitHeads`; a needle of zeros only has an empty head).
   const zeros = point - significant.length;
   if (m.needles.find(significant)) return true;
-  return m.digits.some((d) => d.zeros <= zeros && significant.endsWith(d.head));
+  return m.digits?.endsWith(significant, zeros) === true;
 }
 
 /** A number as JavaScript prints it (or any other text), checked as a JSON number is. */
@@ -483,7 +601,7 @@ function redactJsonText(m: Matcher, text: string): string | null {
       if (c === 0x5c) {
         const e = text.charCodeAt(j + 1);
         if (e === 0x75) {
-          if (!/^[0-9a-fA-F]{4}$/.test(text.slice(j + 2, j + 6))) return false;
+          if (!hex4(text, j + 2)) return false;
           j += 6;
         } else if (
           e === 0x22 ||
@@ -655,9 +773,51 @@ function redactValue(m: Matcher, root: unknown): unknown {
   }
 }
 
-/** `s` with every run of plain spellings replaced by one marker; `s` itself when it has none. */
-function replaceForms(m: Matcher, s: string): string {
-  const spans = m.forms().spans(s);
+/**
+ * Where the plain spellings of a value are in `s` (the value, JSON-escaped, URL-encoded), also as they appear in each
+ * decoded spelling, placed back in `s`: an encoded echo that overlaps a plain one, or a value that starts another,
+ * is then replaced as one run, not cut where the plain one ends. Start and end pairs, sorted and merged.
+ */
+function echoSpans(m: Matcher, s: string): number[] {
+  const forms = m.forms();
+  const found = forms.spans(s);
+  const place = (decoded: string, back: (start: number, end: number) => [number, number]): void => {
+    const spans = forms.spans(decoded);
+    for (let k = 0; k < spans.length; k += 2) found.push(...back(spans[k] as number, spans[k + 1] as number));
+  };
+  const percent = new Origins();
+  const decoded = percentDecode(s, percent);
+  if (decoded !== s) place(decoded, (start, end) => percent.range(start, end));
+  const escapes = new Origins();
+  const unescaped = unescapeJson(s, escapes);
+  if (unescaped !== s) {
+    place(unescaped, (start, end) => escapes.range(start, end));
+    const inner = new Origins();
+    const both = percentDecode(unescaped, inner);
+    if (both !== unescaped) {
+      place(both, (start, end) => {
+        const [from, to] = inner.range(start, end);
+        return escapes.range(from, to);
+      });
+    }
+  }
+  const order = Array.from({ length: found.length / 2 }, (_, k) => k).sort(
+    (x, y) => (found[2 * x] as number) - (found[2 * y] as number),
+  );
+  const merged: number[] = [];
+  for (const k of order) {
+    const start = found[2 * k] as number;
+    const end = found[2 * k + 1] as number;
+    const top = merged.length - 1;
+    if (top > 0 && start <= (merged[top] as number)) merged[top] = Math.max(merged[top] as number, end);
+    else merged.push(start, end);
+  }
+  return merged;
+}
+
+/** `s` with every span of an echo replaced by one marker; `s` itself when there is none. */
+function replaceEchoes(m: Matcher, s: string): string {
+  const spans = echoSpans(m, s);
   if (spans.length === 0) return s;
   const parts: string[] = [];
   let pos = 0;
@@ -670,13 +830,13 @@ function replaceForms(m: Matcher, s: string): string {
 }
 
 /**
- * Plain spellings are replaced in place so the rest stays readable; if there is none, or another spelling is still
- * found (another encoding, base64, escapes), the whole string is replaced. `holds` is true when the caller already
+ * Echoes are replaced in place so the rest stays readable; if none is placed, or a spelling is still found after that
+ * (base64, say), the whole string is replaced. `holds` is true when the caller already
  * knows that `s` carries a value, which saves a pass over it.
  */
 function scrub(m: Matcher, s: string, holds = false): string {
   if (!holds && !contains(m, s)) return s;
-  const partial = replaceForms(m, s);
+  const partial = replaceEchoes(m, s);
   return partial === s || contains(m, partial) ? REDACTED : partial;
 }
 
@@ -686,7 +846,7 @@ function scrub(m: Matcher, s: string, holds = false): string {
  */
 function writeBack(m: Matcher, value: string): string {
   const whole = JSON.stringify(REDACTED);
-  const partial = replaceForms(m, value);
+  const partial = replaceEchoes(m, value);
   if (partial === value || contains(m, partial)) return whole;
   const written = JSON.stringify(partial);
   return contains(m, written.slice(1, -1)) ? whole : written;
@@ -729,12 +889,21 @@ export function echoRedactor(values: readonly string[]): EchoRedactor {
   };
 }
 
+/** The values and redactor of the last `redactEcho` call, reused while a caller passes the same strings. */
+let last: { values: readonly string[]; redactor: EchoRedactor } | undefined;
+
 /**
  * An echoed value is replaced as it is, URL-encoded, JSON-escaped and as base64, in the spellings `contains`
- * describes; empty values are ignored.
+ * describes; empty values are ignored. A caller that passes the same strings again (a new array of them too, as a
+ * copy of a set) reuses the redactor built for them: building costs in proportion to their total length.
  */
 export function redactEcho(text: string, values: readonly string[]): string {
-  return echoRedactor(values).text(text);
+  const same =
+    last !== undefined &&
+    last.values.length === values.length &&
+    values.every((v, i) => v === (last as { values: readonly string[] }).values[i]);
+  if (!same) last = { values: [...values], redactor: echoRedactor(values) };
+  return (last as { redactor: EchoRedactor }).redactor.text(text);
 }
 
 /** Replaces echoed values in parsed JSON: keys, strings, and numbers that spell a digits-only value. */

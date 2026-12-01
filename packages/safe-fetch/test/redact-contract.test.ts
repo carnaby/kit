@@ -238,6 +238,29 @@ describe('echo redaction contract', () => {
     }
   });
 
+  it('redacts an error body over 64 kB read whole as a JSON body, and one cut there as text', async () => {
+    const value = VALUES.quoted;
+    // JSON inside a JSON string, and a number in another spelling: what only the JSON pass finds.
+    const nested = (pad: number) =>
+      JSON.stringify({ error: JSON.stringify({ key: value }), pad: 'a'.repeat(pad) });
+    const number = (pad: number) => `{"n":1.2345678901e10,"pad":"${'a'.repeat(pad)}"}`;
+    // Read whole: within 64 kB plus the slack read past it (16 bytes per byte of the value).
+    const over = 64 * 1024 + 100;
+    const server = await serve([nested(over), number(over), nested(200 * 1024)]);
+    const fetchError = async (index: number, value: string) => {
+      const res = await safeFetch(`${server.origin}/${index}?status=500&type=application/json`, undefined, {
+        privateHosts: LOCAL,
+        credentials: [header(server.origin, value)],
+      });
+      return res.text();
+    };
+    expect(nested(over).length).toBeLessThan(64 * 1024 + 16 * DIGITS.length);
+    expect(await fetchError(0, value)).not.toContain('live');
+    expect(await fetchError(1, DIGITS)).not.toContain('1.2345678901e10');
+    // Documented miss: a body cut at 64 kB is not JSON, so only the text spellings are looked for.
+    expect(await fetchError(2, value)).toContain(jsonEscaped(jsonEscaped(value)));
+  });
+
   it('lets the documented misses through', async () => {
     const server = await serve(MISSES.map((c) => c.body(c.value)));
     for (const [index, c] of MISSES.entries()) {
