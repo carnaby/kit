@@ -195,31 +195,59 @@ const sdkFetch = createSafeFetch({
 
 ### What is redacted
 
-The values a request sent are redacted from the response (headers, status text and body) in the spellings a server
-is likely to echo them: as they are, URL-encoded, JSON-escaped (also JSON inside a JSON string) and as base64. A
-partial echo and any other transformation (a hash, hex, a value split across fields) is not caught.
+Echo redaction is a defence in depth for an upstream that accidentally reflects a credential it was sent (in an
+error message, a request dump, a header). It is not a guarantee: the upstream received the value, and it can
+return it in any form it likes. Whoever connects an API that echoes its key is responsible for that API.
+
+The values a request sent are redacted from the response (headers, status text and body) in a bounded set of
+spellings:
+
+- as they are, in any case, letter by letter (`ß` is not `ss`, and letters outside the Basic Multilingual Plane, such
+  as Deseret, are compared as they are);
+- URL-encoded once, with `+` read as a space, whichever characters the encoder left raw;
+- JSON-escaped once, including `\uXXXX` and `\/`;
+- URL-encoded inside JSON-escaped text (a URL with an encoded key, in JSON);
+- as base64 or base64url, also inside a longer encoded string such as `user:value` in Basic auth;
+- for a digits-only value, as a number in another spelling (see below).
+
+Inside a string of a JSON body, the string is decoded first, so JSON carried in a JSON string gets one level more.
+
+Not redacted: a value encoded twice or more (URL-encoded twice, URL-encoded JSON with escapes, JSON escaped twice in
+plain text, JSON three levels deep in a JSON body), a digits-only value written as a number inside a string
+(`"1.23e20"`), a partial echo (the last four characters, say) and any other transformation (a hash, hex, a value
+split across fields). An error body larger than 64 kB plus a slack (see "Limits") is cut before it is redacted, so it is no longer
+JSON and gets only the text spellings: JSON inside a JSON string and number spellings are not caught there.
+The tests in
+[`redact-contract.test.ts`](https://github.com/carnaby/kit/blob/main/packages/safe-fetch/test/redact-contract.test.ts)
+list both sides of this boundary.
 
 A body that is valid JSON, whatever its `content-type` says (a leading byte order mark is allowed and kept), is
 redacted token by token: only a key, a string or a number that carries a value is replaced (a number with
 `"[REDACTED]"`), everything else stays byte for byte, and the body stays valid JSON. A value is also caught as a
-number in another spelling, such as `1.2345678901e10` for `12345678901` or `-1.23456789e9` for `-1234567890`; a
-number that only shares digits with a value, such as `1234567.8901`, is left alone. If a value is still found in the
-text after that (a value that is itself JSON echoed as structure, or one spread over two tokens, the contents of the
-tokens escaped or not), what the token pass produced gets plain-text redaction on top, so redaction wins over
-validity. Such a value is found when the server writes the structure as the value has it; with other whitespace
-between the tokens, or a number written another way, it is not. Any other body gets plain-text redaction; a body
-with nothing echoed goes out as it arrived. Plain-text redaction replaces the plain spellings of a value in place and
-keeps the rest readable; a string with an echo that still holds another spelling, or that has the character `İ`
-(U+0130, whose lowercase is longer), is replaced whole.
+number in another spelling, such as `1.2345678901e10` for `12345678901` or `-1.23456789e9` for `-1234567890`; a number
+that only shares digits with a value, such as `1234567.8901`, is left alone. If a value is still found in the text
+after that (a value that is itself JSON echoed as structure, or one spread over two tokens, the contents of the tokens
+escaped or not), what the token pass produced gets plain-text redaction on top, so redaction wins over validity. Such
+a value is found when the server writes the structure as the value has it; with other whitespace between the tokens,
+or a number written another way, it is not. Any other body gets plain-text redaction; a body with nothing echoed goes
+out as it arrived. Plain-text redaction replaces each echo in place, in any of the spellings above except base64, and
+keeps the rest readable; a string that still holds a spelling after that is replaced whole. When a value holds `%` or
+a backslash, the characters that start an escape, an echo of it could take the start of an escape that another echo
+begins with: then every echo replaces its whole string (in a JSON body, its whole token).
 
-Redaction runs on the main thread, without a parse tree and without recursion, so its time and memory grow with the
-size of the body only. On a fast machine a typical 5 MB body takes well under 0.1 s. The costliest shapes we know,
-built to need every level of JSON and percent decoding (many short strings, or one long one, full of escapes), take
-about 0.5 s for 5 MB, JSON or not, and up to about 1.5 s with an echo or when a value holds a double quote; numbers
-with a huge exponent take about 1.2 s when a value is a long run of digits. Their memory is mostly garbage the engine
-collects when it must: they complete in a 64 MB heap (`--max-old-space-size=64`), and with an unconstrained heap the
-process can grow by up to about 350 MB while such bodies, with an echo, follow one another. To bound time and memory,
-lower `maxBytes`, or the heap with `--max-old-space-size`.
+Redaction runs on the main thread, without a parse tree and without recursion. Every search is one pass of one
+automaton over all values (Aho–Corasick), so its time and memory grow with the size of the body only, whatever the
+values look like or how many there are: a repetitive value such as `"ab" + "a".repeat(2046)` costs what a random one
+does. Building it costs time and memory in proportion to the total length of the values: a few keys take well under a
+millisecond (and about 5 ms once per process for a table of letter cases); 300 values of 4 kB take about 1 s and 110
+MB for letters and digits, about 1.4 s and 190 MB with punctuation, and about 3.4 s and 530 MB outside ASCII, and up
+to as much again on the first echo. `redactEcho` keeps the last one it built and reuses it while it is passed the same
+strings; every other call builds its own. On a fast machine a typical 5 MB body takes about 0.05 to 0.2 s. The
+costliest shapes we know (many short strings, or one long one, full of JSON and percent escapes) take about 0.35 s for
+5 MB, JSON or not, and up to about 1.2 s with an echo whose escapes are placed back. Their memory is mostly garbage
+the engine collects when it must: they complete in a 64 MB heap (`--max-old-space-size=64`), and with an unconstrained
+heap the process can grow by up to about 400 MB while such bodies, with an echo, follow one another. To bound time and
+memory, lower `maxBytes`, or the heap with `--max-old-space-size`.
 
 The companion package [`@carnaby/vault`](https://github.com/carnaby/kit/tree/main/packages/vault) provides providers
 that read encrypted secrets bound to their target.
@@ -272,14 +300,16 @@ console.log(response.status, finalUrl);
   `timeoutMs` sets one. Use it for downloads and server-sent events, with credentials you do not mind in the stream.
 
 A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
-64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut, so a value cut in half at
-the limit is still caught in every spelling with one level of escaping (a value escaped as JSON inside a JSON string
-and cut at the limit can stay partly readable at the end of the body). A larger error body is cut, not `too_large`,
-and its `content-length` is not compared with the limit. If reading it fails for any reason other than an abort of
-your own signal (it runs out of time: the 10 s default, your `timeoutMs` or an `AbortSignal.timeout` of yours; the
-connection drops; the body does not decode),
-you still get the response with its status and redacted headers and an **empty** body; nothing already read is
-returned. Any other abort of your own signal ends in `aborted`.
+64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut. A body that fits in the limit
+plus a slack of 16 bytes per byte of the longest value is redacted whole, as JSON when it is JSON, and then cut; a
+longer one is cut there and redacted as text, so a value cut in half at the limit is still caught in the text
+spellings (a spelling no encoder writes, such as a percent escape with every character as a JSON unicode escape, is
+longer than the slack and can stay partly readable at the cut). A larger error body is cut, not `too_large`, and its
+`content-length` is not compared with the limit. If
+reading it fails for any reason other than an abort of your own signal (it runs out of time: the 10 s default, your
+`timeoutMs` or an `AbortSignal.timeout` of yours; the connection drops; the body does not decode), you still get the
+response with its status and redacted headers and an **empty** body; nothing already read is returned. Any other abort
+of your own signal ends in `aborted`.
 
 The address checks, redirect rules, error rewriting and header redaction are the same in both modes. The response is a
 new global `Response`; `content-length`, `content-encoding` and `transfer-encoding` are dropped, because the body is

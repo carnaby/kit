@@ -103,11 +103,19 @@ async function expectStraddlingEchoRedacted(limits: 'strict' | 'streaming'): Pro
   const token = 'straddle-secret-token-0123456789';
   const at = 64 * 1024 - 6;
   const echoes = `${token} `.repeat(500);
+  const bs = String.fromCharCode(92);
+  const hex = (c: string) => c.charCodeAt(0).toString(16).padStart(2, '0');
+  /** The widest spellings in the bound: every character as a JSON escape (6 bytes), and as a percent escape whose "%" is a JSON escape (8 bytes). */
+  const wide: Record<string, string> = {
+    '/escaped': [...token].map((c) => `${bs}u00${hex(c)}`).join(''),
+    '/escaped-percent': [...token].map((c) => `${bs}u0025${hex(c)}`).join(''),
+  };
   const bodies: Record<string, string> = {
     '/plain': `${'a'.repeat(at)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
     '/shifted': `${echoes}${'a'.repeat(at - echoes.length)}${token}${'b'.repeat(70 * 1024 - at - token.length)}`,
-    '/encoded': `${'a'.repeat(at)}${encodeURIComponent(encodeURIComponent(token))}${'b'.repeat(6 * 1024)}`,
   };
+  for (const [path, wire] of Object.entries(wide))
+    bodies[path] = `${'a'.repeat(at)}${wire}${'b'.repeat(6 * 1024)}`;
   // An echo cut off at the end of what is read (64 kB plus 16 bytes per byte of the value), after echoes that
   // shrink when redacted: it must not move into the first 64 kB of the result.
   const readEnd = 64 * 1024 + 16 * token.length - 6;
@@ -126,10 +134,11 @@ async function expectStraddlingEchoRedacted(limits: 'strict' | 'streaming'): Pro
     expect(res.status, path).toBe(500);
     const text = await res.text();
     expect(Buffer.byteLength(text), path).toBeLessThanOrEqual(64 * 1024);
-    for (let n = 4; n < token.length; n += 1) {
-      expect(text.endsWith(token.slice(0, n)), `${path} ${n}`).toBe(false);
+    const spelled = wide[path] ?? token;
+    for (let n = 4; n < spelled.length; n += 1) {
+      expect(text.endsWith(spelled.slice(0, n)), `${path} ${n}`).toBe(false);
     }
-    expect(text, path).not.toContain(token.slice(0, -1));
+    expect(text, path).not.toContain(spelled.slice(0, -1));
     expect(text.startsWith(['/shifted', '/read-end'].includes(path) ? `${R} ` : 'aaa'), path).toBe(true);
   }
 }
@@ -594,7 +603,7 @@ describe('limits, errors and echo redaction', () => {
     expect(await response.text()).toBe(raw);
   });
 
-  it('redacts a value with a quote and a backslash in a response, also in broken JSON', async () => {
+  it('replaces the whole text of a response that echoes a value with a backslash, also broken JSON', async () => {
     const value = 'ab"cd\\ef-token-123';
     const escaped = JSON.stringify(value).slice(1, -1);
     const server = await startServer((req, res) => {
@@ -610,11 +619,11 @@ describe('limits, errors and echo redaction', () => {
     const broken = await (
       await safeFetch(`${server.origin}/broken-json`, undefined, { privateHosts: LOCAL, credentials })
     ).text();
-    expect(broken).toBe(`{"echo":"${R}","truncated`);
+    expect(broken).toBe(R);
     const text = await (
       await safeFetch(`${server.origin}/text`, undefined, { privateHosts: LOCAL, credentials })
     ).text();
-    expect(text).toBe(`invalid key "${R}" (escaped) or ${R} (raw)`);
+    expect(text).toBe(R);
     const streamed = await (
       await safeFetch(`${server.origin}/text`, undefined, {
         privateHosts: LOCAL,
@@ -622,7 +631,7 @@ describe('limits, errors and echo redaction', () => {
         limits: 'streaming',
       })
     ).text();
-    expect(streamed).toBe(`invalid key "${R}" (escaped) or ${R} (raw)`);
+    expect(streamed).toBe(R);
   });
 
   it('returns a global Response without url and with redacted headers in streaming 2xx', async () => {
@@ -1186,10 +1195,6 @@ describe('echo redaction of JSON bodies', () => {
       '/unicode': JSON.stringify([
         { id: 1, request: authorization.replace('+', '\\u002b').replace('=', '\\u003d') },
       ]),
-      // Three levels deep, "/" escaped on the innermost one: the token is escaped three times over on the wire.
-      '/triple': JSON.stringify([
-        { id: 1, request: JSON.stringify({ inner: authorization.replace('/', '\\/') }) },
-      ]),
     };
     const server = await bodyServer(bodies);
     for (const path of Object.keys(bodies)) {
@@ -1201,7 +1206,9 @@ describe('echo redaction of JSON bodies', () => {
         const label = `${path}${query} ${limits}`;
         const text = await fetchText(`${server.origin}${path}${query}`, TOKEN, limits);
         expect(text, label).not.toContain('sk_live');
-        expect(JSON.parse(text), label).toEqual([{ id: 1, request: R }]);
+        expect(JSON.parse(text), label).toEqual([
+          { id: 1, request: JSON.stringify({ authorization: `Bearer ${R}` }) },
+        ]);
       }
     }
   });

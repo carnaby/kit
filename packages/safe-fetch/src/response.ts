@@ -81,10 +81,10 @@ const tooLarge = (hop: number): SafeFetchError =>
 
 /**
  * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole. 16 per
- * byte of the value covers the spellings a server writes: the value as is, JSON-escaped (`\u00XX`, 6 bytes), URL-
- * encoded up to four times over (9 bytes), and that with each `%` as `\u0025` (14 bytes). Longer spellings the
- * matcher still decodes (every character of a quadruple percent-encoding as `\u00XX`, 54 bytes; JSON inside a JSON
- * string) are caught whole, and only partly when the cut splits them.
+ * byte of the value covers the spellings servers write: the value as is, JSON-escaped (`\u00XX`, 6 bytes),
+ * URL-encoded (3 bytes), URL-encoded inside JSON-escaped text (`\u0025` and two digits, 8 bytes), JSON inside a
+ * JSON string (`\\u00XX`, 7 bytes) and base64 (under 2). A spelling no encoder writes can be longer (every
+ * character of a percent escape as `\u00XX`, 18 bytes); cut at the limit, it can stay partly readable.
  */
 const SLACK_PER_VALUE_BYTE = 16;
 
@@ -139,7 +139,7 @@ function redactedBody(bytes: Buffer, redactor: EchoRedactor): Buffer | string {
   const text = bytes.toString('utf8');
   const json = redactor.jsonText(text);
   if (json !== null) {
-    if (!redactor.leftOver(json)) return json === text ? bytes : json;
+    if (!redactor.contains(json)) return json === text ? bytes : json;
     return redactor.text(json, true);
   }
   // Nothing echoed: binary stays intact.
@@ -167,8 +167,9 @@ function withinLimit(body: Buffer | string, limit: number): Buffer | string {
 
 /**
  * An error body cut to `limit` bytes, redacted before the cut: `limit + slack` bytes are read, so every echo that
- * reaches into the first `limit` bytes is seen whole. Only an echo cut off at the end of what was read can stay
- * partly unredacted; it lies in the last `slack` bytes, which are dropped.
+ * reaches into the first `limit` bytes is seen whole. A body that fits in what is read is redacted as a whole body
+ * (as JSON when it is JSON); a longer one is cut there, is no longer JSON, and gets plain-text redaction. Only an echo
+ * cut off at the end of what was read can stay partly unredacted; it lies in the last `slack` bytes, which are dropped.
  */
 async function truncatedErrorBody(
   body: ReadableStream<Uint8Array> | null,
@@ -177,14 +178,23 @@ async function truncatedErrorBody(
   redactor: EchoRedactor,
   context: { hop: number; deadline: AbortSignal | undefined },
 ): Promise<Buffer | string> {
-  const slack = SLACK_PER_VALUE_BYTE * Math.max(0, ...values.map((v) => Buffer.byteLength(v, 'utf8')));
+  // A loop, not Math.max(...): a spread of a very long list overflows the call stack.
+  let longest = 0;
+  for (const v of values) longest = Math.max(longest, Buffer.byteLength(v, 'utf8'));
+  const slack = SLACK_PER_VALUE_BYTE * longest;
   const { bytes, cut } = await readCapped(body, limit + slack, false, context.hop, context.deadline);
   if (bytes.length <= limit) return withinLimit(redactedBody(bytes, redactor), limit);
+  if (!cut) {
+    // Read whole, so a JSON body is still JSON: redacted as one, then cut.
+    const whole = redactedBody(bytes, redactor);
+    return typeof whole === 'string' ? withinLimit(whole, limit) : whole.subarray(0, limit);
+  }
+  // Cut: not JSON any more, so only the spellings in text are looked for.
   const text = bytes.toString('utf8');
   if (!redactor.contains(text)) return bytes.subarray(0, limit);
   const redacted = redactor.text(text);
   if (redacted === REDACTED) return withinLimit(redacted, limit);
-  return cutBytes(redacted, cut ? Math.min(limit, Buffer.byteLength(redacted, 'utf8') - slack) : limit);
+  return cutBytes(redacted, Math.min(limit, Buffer.byteLength(redacted, 'utf8') - slack));
 }
 
 /**
