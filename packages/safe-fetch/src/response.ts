@@ -81,10 +81,9 @@ const tooLarge = (hop: number): SafeFetchError =>
 
 /**
  * Bytes past the 64 kB cut of an error body that are read too, so an echo straddling the cut is seen whole. 16 per
- * byte of the value covers the spellings a server writes: the value as is, JSON-escaped (`\u00XX`, 6 bytes), URL-
- * encoded up to four times over (9 bytes), and that with each `%` as `\u0025` (14 bytes). Longer spellings the
- * matcher still decodes (every character of a quadruple percent-encoding as `\u00XX`, 54 bytes; JSON inside a JSON
- * string) are caught whole, and only partly when the cut splits them.
+ * byte of the value covers every spelling the matcher decodes: the value as is, JSON-escaped (`\u00XX`, 6 bytes),
+ * URL-encoded (3 bytes), URL-encoded inside JSON-escaped text (`\u0025` and two digits, 8 bytes), JSON inside a JSON
+ * string (`\\u00XX`, 7 bytes) and base64 (under 2).
  */
 const SLACK_PER_VALUE_BYTE = 16;
 
@@ -139,7 +138,7 @@ function redactedBody(bytes: Buffer, redactor: EchoRedactor): Buffer | string {
   const text = bytes.toString('utf8');
   const json = redactor.jsonText(text);
   if (json !== null) {
-    if (!redactor.leftOver(json)) return json === text ? bytes : json;
+    if (!redactor.contains(json)) return json === text ? bytes : json;
     return redactor.text(json, true);
   }
   // Nothing echoed: binary stays intact.

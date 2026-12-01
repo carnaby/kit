@@ -1,15 +1,210 @@
 /**
- * Redaction of echoed secrets. An API may reflect a credential it was sent (in an error message, a request dump,
- * a header); every spelling of the value we can reasonably predict is replaced before the response leaves this
- * package. Not caught: a partial echo (the last four characters, say) and any other transformation (hashing, hex,
- * splitting across fields).
+ * Redaction of echoed secrets: a defence in depth for an upstream that reflects a credential it was sent (in an error
+ * message, a request dump, a header), not a guarantee. The spellings are bounded on purpose: the value as it is, in
+ * any case; URL-encoded once ("+" read as a space); JSON-escaped once; both, URL-encoded inside JSON-escaped text; as
+ * base64 or base64url; and for a digits-only value, its number spellings. A JSON string token gets one JSON level
+ * more (JSON inside a JSON string). Not caught: deeper or repeated encodings, a partial echo and any other
+ * transformation. Every search is one pass of one automaton over all needles, so the cost is linear in the text and
+ * does not depend on what the values look like.
  */
 
 export const REDACTED = '[REDACTED]';
 /** Significant digits shorter than this are too common to treat a number as an echo of a digits-only value. */
 const MIN_NUMERIC_NEEDLE = 8;
-/** JSON escapes (JSON carried in a JSON string, and so on) and percent escapes are undone up to this many times. */
-const DECODE_ROUNDS = 4;
+
+let foldTable: Uint16Array | undefined;
+
+/**
+ * Each UTF-16 code unit mapped to the one it is compared as: its lowercase (through its uppercase, so "ς" and "σ"
+ * meet), itself when the case mapping is not one unit (U+0130), and "+" as a space. One unit for one unit, so
+ * positions in the text and in what is matched stay the same. Built once, on first use (about 5 ms).
+ */
+function fold(): Uint16Array {
+  if (foldTable) return foldTable;
+  const table = new Uint16Array(0x10000);
+  for (let unit = 0; unit < 0x10000; unit += 1) {
+    const c = String.fromCharCode(unit);
+    const upper = c.toUpperCase();
+    const lower = (upper.length === 1 ? upper : c).toLowerCase();
+    const plain = c.toLowerCase();
+    table[unit] = lower.length === 1 ? lower.charCodeAt(0) : plain.length === 1 ? plain.charCodeAt(0) : unit;
+  }
+  table[0x2b] = 0x20;
+  foldTable = table;
+  return table;
+}
+
+/** A growable Int32Array. */
+class Ints {
+  data = new Int32Array(64);
+  push(at: number, value: number): void {
+    if (at >= this.data.length) {
+      const grown = new Int32Array(this.data.length * 2);
+      grown.set(this.data);
+      this.data = grown;
+    }
+    this.data[at] = value;
+  }
+}
+
+/**
+ * Aho–Corasick over a set of needles, compared after `fold`. A search is one pass over the text whatever the needles
+ * look like: a substring search per needle costs about text × needle for a repetitive needle ("ab" + "a" × 2046
+ * against a run of "a"). The trie is kept in typed arrays (children as sibling lists), so tens of thousands of needles
+ * cost memory in proportion to their length and nothing per node beyond that.
+ */
+class Automaton {
+  /** The class of each folded unit that some needle has, from 1; 0 for any other. */
+  readonly #ascii = new Uint16Array(128);
+  readonly #wide = new Map<number, number>();
+  /** The class of each ASCII unit as it is, before folding: most text is ASCII, and this skips a lookup. */
+  readonly #byAscii = new Uint16Array(128);
+  /** The child of the root for each class; 0 when there is none (the root is node 0, never a child). */
+  readonly #rootChild: Int32Array;
+  readonly #firstChild: Int32Array;
+  readonly #nextSibling: Int32Array;
+  readonly #key: Int32Array;
+  readonly #fail: Int32Array;
+  /** The length of the longest needle that ends at this node (as a suffix of its path); 0 for none. */
+  readonly #out: Int32Array;
+  /** The length of the shortest needle. */
+  readonly shortest: number;
+
+  constructor(needles: readonly string[]) {
+    const f = fold();
+    let classes = 0;
+    const classOf = (unit: number): number => {
+      const folded = f[unit] as number;
+      if (folded < 128) {
+        if (this.#ascii[folded] === 0) this.#ascii[folded] = ++classes;
+        return this.#ascii[folded] as number;
+      }
+      let c = this.#wide.get(folded);
+      if (c === undefined) {
+        c = ++classes;
+        this.#wide.set(folded, c);
+      }
+      return c;
+    };
+    const firstChild = new Ints();
+    const nextSibling = new Ints();
+    const key = new Ints();
+    const ends = new Ints();
+    let nodes = 1;
+    firstChild.push(0, 0);
+    nextSibling.push(0, 0);
+    key.push(0, 0);
+    ends.push(0, 0);
+    let shortest = Number.POSITIVE_INFINITY;
+    for (const needle of needles) {
+      if (needle.length === 0) continue;
+      shortest = Math.min(shortest, needle.length);
+      let node = 0;
+      for (let i = 0; i < needle.length; i += 1) {
+        const c = classOf(needle.charCodeAt(i));
+        let child = firstChild.data[node] as number;
+        while (child !== 0 && key.data[child] !== c) child = nextSibling.data[child] as number;
+        if (child === 0) {
+          child = nodes;
+          nodes += 1;
+          key.push(child, c);
+          firstChild.push(child, 0);
+          nextSibling.push(child, firstChild.data[node] as number);
+          ends.push(child, 0);
+          firstChild.data[node] = child;
+        }
+        node = child;
+      }
+      ends.data[node] = needle.length;
+    }
+    this.shortest = shortest;
+    for (let unit = 0; unit < 128; unit += 1) this.#byAscii[unit] = this.#ascii[f[unit] as number] as number;
+    this.#firstChild = firstChild.data;
+    this.#nextSibling = nextSibling.data;
+    this.#key = key.data;
+    this.#rootChild = new Int32Array(classes + 1);
+    for (let child = this.#firstChild[0] as number; child !== 0; child = this.#nextSibling[child] as number) {
+      this.#rootChild[this.#key[child] as number] = child;
+    }
+    // Failure links and outputs, breadth first: a node's failure link is shallower, so it is done before the node.
+    this.#fail = new Int32Array(nodes);
+    this.#out = new Int32Array(nodes);
+    const queue = new Int32Array(nodes);
+    let head = 0;
+    let tail = 0;
+    for (let child = this.#firstChild[0] as number; child !== 0; child = this.#nextSibling[child] as number) {
+      this.#out[child] = ends.data[child] as number;
+      queue[tail++] = child;
+    }
+    while (head < tail) {
+      const node = queue[head++] as number;
+      for (
+        let child = this.#firstChild[node] as number;
+        child !== 0;
+        child = this.#nextSibling[child] as number
+      ) {
+        const target = this.#step(this.#fail[node] as number, this.#key[child] as number);
+        this.#fail[child] = target;
+        this.#out[child] = (ends.data[child] as number) || (this.#out[target] as number);
+        queue[tail++] = child;
+      }
+    }
+  }
+
+  /** The node after reading class `c` at `node`, following failure links; the root when no needle goes on. */
+  #step(node: number, c: number): number {
+    let at = node;
+    for (;;) {
+      if (at === 0) return this.#rootChild[c] as number;
+      let child = this.#firstChild[at] as number;
+      while (child !== 0 && this.#key[child] !== c) child = this.#nextSibling[child] as number;
+      if (child !== 0) return child;
+      at = this.#fail[at] as number;
+    }
+  }
+
+  #classOf(unit: number): number {
+    if (unit < 128) return this.#byAscii[unit] as number;
+    const folded = (foldTable as Uint16Array)[unit] as number;
+    return folded < 128 ? (this.#ascii[folded] as number) : (this.#wide.get(folded) ?? 0);
+  }
+
+  /** Whether `s` holds any needle. */
+  find(s: string): boolean {
+    if (s.length < this.shortest) return false;
+    let node = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      const c = this.#classOf(s.charCodeAt(i));
+      node = c === 0 ? 0 : this.#step(node, c);
+      if (this.#out[node] !== 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Where needles are in `s`: start and end of each run of overlapping matches, in order, as one flat list. Each
+   * position reports the longest needle ending there, and every shorter one ending there lies inside it.
+   */
+  spans(s: string): number[] {
+    const spans: number[] = [];
+    if (s.length < this.shortest) return spans;
+    let node = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      const c = this.#classOf(s.charCodeAt(i));
+      node = c === 0 ? 0 : this.#step(node, c);
+      const length = this.#out[node] as number;
+      if (length === 0) continue;
+      let start = i + 1 - length;
+      // Runs end in order; a long needle can reach back over several runs, which merge into it.
+      while (spans.length > 0 && (spans[spans.length - 1] as number) > start) {
+        start = Math.min(start, spans[spans.length - 2] as number);
+        spans.length -= 2;
+      }
+      spans.push(start, i + 1);
+    }
+    return spans;
+  }
+}
 
 /** Base64/base64url cores of a value at each byte alignment (finds `user:value` in Basic auth echoes). */
 function base64Cores(value: string): string[] {
@@ -22,66 +217,52 @@ function base64Cores(value: string): string[] {
 }
 
 interface Matcher {
-  /** Lowercased strings whose presence in a normalised candidate means an echo. */
-  needles: string[];
-  /** The length of the shortest and the longest needle. */
+  /** The value, its base64 cores and, for a digits-only value, its significant digits: found in a decoded spelling. */
+  needles: Automaton;
+  /** The length of the shortest needle. */
   shortest: number;
-  longest: number;
   /**
-   * When a needle has a space (the only case where "+" read as a space can matter): the needles with every "+" as a
-   * space, matched against spellings with every "+" as a space. One spelling then stands for both readings of "+":
-   * decoding neither makes nor consumes a "+", except %2B, where the match only widens.
+   * The value as is, JSON-escaped and in the two common URL encodings: replaced in place for a readable partial
+   * redaction. Built on the first echo.
    */
-  spaced: string[] | null;
-  /**
-   * The value as is, JSON-escaped and in the two common URL encodings, lowercased, longest first: replaced in place
-   * for a readable partial redaction.
-   */
-  forms: string[];
-  /** The length of the longest needle made of digits only; 0 when there is none. */
-  digits: number;
-  /**
-   * Whether a value holds a double quote. Of the spellings the matcher decodes (escapes, percent encoding, base64),
-   * all live inside a string token, and a value can leave a string token only through its closing quote, which no
-   * decoding removes: so only such a value can be spelled across tokens in a decoded form. A value spanning tokens is
-   * otherwise matched as the server wrote the structure; a number written another way there, or other whitespace
-   * between the tokens, is not caught (nor was it before).
-   */
-  quoted: boolean;
+  forms(): Automaton;
+  /** Each needle made of digits only, as its digits before its trailing zeros and the number of those zeros. */
+  digits: { head: string; zeros: number }[];
 }
 
 function matcher(values: readonly string[]): Matcher {
-  const needles = values.flatMap((v) => {
-    const significant = /^\d+$/.test(v) ? v.replace(/^0+/, '') : '';
-    return [v, ...base64Cores(v), ...(significant.length >= MIN_NUMERIC_NEEDLE ? [significant] : [])];
-  });
-  const forms = values.flatMap((v) => [
-    v,
-    JSON.stringify(v).slice(1, -1),
-    encodeURIComponent(v),
-    new URLSearchParams({ v }).toString().slice(2),
-  ]);
-  const lowered = [...new Set(needles.map((n) => n.toLowerCase()))].filter((n) => n.length > 0);
-  // A loop, not Math.min(...): a spread of tens of thousands of needles overflows the call stack.
-  let shortest = Number.POSITIVE_INFINITY;
-  let longest = 0;
-  let digits = 0;
-  for (const n of lowered) {
-    shortest = Math.min(shortest, n.length);
-    longest = Math.max(longest, n.length);
-    if (/^\d+$/.test(n)) digits = Math.max(digits, n.length);
+  const needles: string[] = [];
+  const digits: Matcher['digits'] = [];
+  for (const v of values) {
+    needles.push(v, ...base64Cores(v));
+    if (/^\d+$/.test(v)) {
+      const significant = v.replace(/^0+/, '');
+      const own = significant.length >= MIN_NUMERIC_NEEDLE ? [v, significant] : [v];
+      needles.push(...own.slice(1));
+      for (const n of own) {
+        let end = n.length;
+        while (end > 0 && n.charCodeAt(end - 1) === 0x30) end -= 1;
+        digits.push({ head: n.slice(0, end), zeros: n.length - end });
+      }
+    }
   }
+  const automaton = new Automaton(needles);
+  let forms: Automaton | undefined;
   return {
-    needles: lowered,
-    shortest,
-    longest,
-    spaced: lowered.some((n) => n.includes(' ')) ? lowered.map((n) => n.replace(/\+/g, ' ')) : null,
-    forms: [...new Set(forms.map((f) => f.toLowerCase()))]
-      .filter((f) => f.length > 0)
-      // Longest first, so a shorter form never splits a longer one.
-      .sort((a, b) => b.length - a.length),
+    needles: automaton,
+    shortest: automaton.shortest,
+    forms: () => {
+      forms ??= new Automaton(
+        values.flatMap((v) => [
+          v,
+          JSON.stringify(v).slice(1, -1),
+          encodeURIComponent(v),
+          new URLSearchParams({ v }).toString().slice(2),
+        ]),
+      );
+      return forms;
+    },
     digits,
-    quoted: values.some((v) => v.includes('"')),
   };
 }
 
@@ -96,7 +277,6 @@ const JSON_ESCAPES: Readonly<Record<string, string>> = {
   t: '\t',
 };
 
-const PERCENT_ESCAPE = /%[0-9a-fA-F]{2}/;
 /** Percent runs up to this many bytes are decoded by hand; longer ones, or any outside ASCII, through a Buffer. */
 const SHORT_RUN = 64;
 
@@ -205,52 +385,32 @@ function unescapeJson(s: string): string {
 export const decoders = { percentDecode, unescapeJson };
 
 /**
- * Whether a string carries a value in any spelling we decode, without case: as is and with JSON escapes undone level
- * by level (JSON carried in a JSON string is escaped twice), each level percent-decoded repeatedly (double encoding),
- * with and without "+" as a space. Each spelling is checked as soon as it is made, and only the ones that can differ
- * are made: most strings of a large body cost one lowercase and a few `includes`.
- *
- * Decoding replaces an escape of two or more characters with one character, whose lowercase is at most two (U+0130
- * is the only character that grows), so no decoding makes a lowercased spelling longer. Once a spelling is shorter
- * than the shortest needle, nothing decoded from it can hold one.
+ * Whether a string carries a value, without case and with "+" read as a space, in one of four spellings: as it is,
+ * percent-decoded, with its JSON escapes undone, and both (URL-encoded text inside JSON-escaped text). At most four
+ * passes, each linear; a spelling that decoding leaves as it was is not searched again. Decoding only shortens a
+ * string, so one shorter than the shortest needle is not decoded at all.
  */
-function contains(m: Matcher, s: string, rounds = DECODE_ROUNDS): boolean {
-  if (2 * s.length < m.shortest) return false;
-  /** -1 when the spelling holds a needle, otherwise the length of its lowercase. */
-  const needles = m.spaced ?? m.needles;
-  const check = (spelling: string): number => {
-    const lower = m.spaced ? spelling.toLowerCase().replace(/\+/g, ' ') : spelling.toLowerCase();
-    return needles.some((n) => lower.includes(n)) ? -1 : lower.length;
-  };
-  const first = check(s);
-  if (first < 0) return true;
-  if (first < m.shortest || !/[%\\+]/.test(s)) return false;
-  let level = s;
-  let levelLength = first;
-  for (let round = 0; ; round += 1) {
-    let current = level;
-    let length = levelLength;
-    for (let i = 0; i < DECODE_ROUNDS && length >= m.shortest && PERCENT_ESCAPE.test(current); i += 1) {
-      current = percentDecode(current);
-      length = check(current);
-      if (length < 0) return true;
-    }
-    if (round === rounds || !level.includes('\\')) return false;
-    const next = unescapeJson(level);
-    if (next === level) return false;
-    level = next;
-    levelLength = check(level);
-    if (levelLength < 0) return true;
-    if (levelLength < m.shortest) return false;
-  }
+function contains(m: Matcher, s: string): boolean {
+  if (s.length < m.shortest) return false;
+  if (m.needles.find(s) || percentFound(m, s)) return true;
+  const unescaped = unescapeJson(s);
+  if (unescaped === s) return false;
+  if (m.needles.find(unescaped)) return true;
+  return percentFound(m, unescaped);
+}
+
+/** Whether `s` percent-decoded, when that changes it, holds a needle. */
+function percentFound(m: Matcher, s: string): boolean {
+  const decoded = percentDecode(s);
+  return decoded !== s && m.needles.find(decoded);
 }
 
 /**
  * Whether a JSON number spells a value. Beside its source text, the number written two other ways: as JavaScript
  * prints it (a signed or decimal value, `-1.23456789e9` as `-1234567890`), and, when it is an integer, as its exact
  * digits past the 17 a double keeps (`1.2345678901e10` as `12345678901`). A number that is not an integer only
- * shares digits with a digits-only value and is left alone. Trailing zeros are put back only as many as the longest
- * digits-only needle could use, and none without such a needle, so a huge exponent costs nothing.
+ * shares digits with a digits-only value and is left alone. The work grows with the number as written, not with its
+ * exponent.
  */
 function numberContains(m: Matcher, source: string, int: string, frac: string, exp: string): boolean {
   if (contains(m, source)) return true;
@@ -269,7 +429,13 @@ function numberContains(m: Matcher, source: string, int: string, frac: string, e
   const significant = digits.slice(first, end);
   const point = int.length - first + (exp === '' ? 0 : Number(exp));
   if (point < significant.length) return false;
-  return contains(m, significant + '0'.repeat(Math.min(point - significant.length, m.digits)));
+  // The integer is `significant` and then `zeros` zeros, which are not written out: for 1e9999 against a long value
+  // that was thousands of characters for every such number. A needle is either inside `significant`, or it ends in
+  // the zeros: then, as `significant` ends with a digit that is not zero, the needle's digits before its own trailing
+  // zeros end where `significant` ends (for a needle of zeros only, the empty head ends there too).
+  const zeros = point - significant.length;
+  if (m.needles.find(significant)) return true;
+  return m.digits.some((d) => d.zeros <= zeros && significant.endsWith(d.head));
 }
 
 /** A number as JavaScript prints it (or any other text), checked as a JSON number is. */
@@ -339,31 +505,20 @@ function redactJsonText(m: Matcher, text: string): string | null {
       }
     }
     i = j + 1;
+    // Decoding only shortens: a token shorter than every needle holds none in any spelling.
+    if (j - start - 1 < m.shortest) return true;
     const raw = text.slice(start + 1, j);
-    /**
-     * The string written back: scrubbed, or replaced whole when its raw spelling still carries a value (a partial
-     * replacement can leave another spelling that only decoding the written-back escapes shows).
-     */
-    const writeBack = (value: string): string => {
-      const partial = replaceForms(m.forms, value);
-      const written = JSON.stringify(partial);
-      // The written-back raw text decodes into the partial text on its first level, so this one check also covers
-      // the check `scrub` makes of the partial text.
-      return partial === REDACTED || contains(m, written.slice(1, -1), DECODE_ROUNDS + 1)
-        ? JSON.stringify(REDACTED)
-        : written;
-    };
     if (!escaped) {
-      if (contains(m, raw)) replace(start, i, writeBack(raw));
+      if (contains(m, raw)) replace(start, i, writeBack(m, raw));
       return true;
     }
-    // The raw text undoes its JSON escapes into the value on its first level, so one check with one more round covers
-    // both. Only the raw text shows a value the server wrote into the string without escaping it (one with a
-    // backslash, say): then the whole string goes, so no stray backslash is left to break the JSON.
-    if (contains(m, raw, DECODE_ROUNDS + 1)) {
-      const value = JSON.parse(text.slice(start, i)) as string;
-      replace(start, i, contains(m, value) ? writeBack(value) : JSON.stringify(REDACTED));
-    }
+    // A token with escapes: the raw text as it is and percent-decoded (a value the server wrote without escaping it,
+    // one with a backslash, say), then the string it stands for in all its spellings, so JSON inside a JSON string is
+    // one level more. The scanner accepted only valid escapes, so undoing them gives what JSON.parse gives, and the
+    // raw text's own unescaped spellings are the value's first two: searched once, through the value.
+    const value = unescapeJson(raw);
+    if (m.needles.find(raw) || percentFound(m, raw) || contains(m, value))
+      replace(start, i, writeBack(m, value));
     return true;
   };
 
@@ -500,48 +655,41 @@ function redactValue(m: Matcher, root: unknown): unknown {
   }
 }
 
-/**
- * `s` with every plain spelling replaced, leftmost first and the longest one at a place, as one alternation of them
- * would; found with `indexOf` on a lowercase copy, so a long value cannot make the search backtrack. A string that
- * changes length when lowercased (U+0130) is replaced whole: its positions would not line up.
- */
-function replaceForms(forms: readonly string[], s: string): string {
-  const lower = s.toLowerCase();
-  if (lower.length !== s.length) return REDACTED;
-  const found = forms.map((f) => lower.indexOf(f));
+/** `s` with every run of plain spellings replaced by one marker; `s` itself when it has none. */
+function replaceForms(m: Matcher, s: string): string {
+  const spans = m.forms().spans(s);
+  if (spans.length === 0) return s;
   const parts: string[] = [];
   let pos = 0;
-  for (;;) {
-    let at = -1;
-    let length = 0;
-    for (let k = 0; k < forms.length; k += 1) {
-      const form = forms[k] as string;
-      let index = found[k] as number;
-      if (index !== -1 && index < pos) {
-        index = lower.indexOf(form, pos);
-        found[k] = index;
-      }
-      if (index !== -1 && (at === -1 || index < at)) {
-        at = index;
-        length = form.length;
-      }
-    }
-    if (at === -1) break;
-    parts.push(s.slice(pos, at), REDACTED);
-    pos = at + length;
+  for (let k = 0; k < spans.length; k += 2) {
+    parts.push(s.slice(pos, spans[k]), REDACTED);
+    pos = spans[k + 1] as number;
   }
-  return parts.length === 0 ? s : parts.join('') + s.slice(pos);
+  parts.push(s.slice(pos));
+  return parts.join('');
 }
 
 /**
- * Plain spellings are replaced in place so the rest stays readable; if any other spelling is still found (another
- * encoding, base64, escapes), the whole string is replaced. `holds` is true when the caller already knows that `s`
- * carries a value, which saves a pass over it.
+ * Plain spellings are replaced in place so the rest stays readable; if there is none, or another spelling is still
+ * found (another encoding, base64, escapes), the whole string is replaced. `holds` is true when the caller already
+ * knows that `s` carries a value, which saves a pass over it.
  */
 function scrub(m: Matcher, s: string, holds = false): string {
   if (!holds && !contains(m, s)) return s;
-  const partial = replaceForms(m.forms, s);
-  return partial === REDACTED || contains(m, partial) ? REDACTED : partial;
+  const partial = replaceForms(m, s);
+  return partial === s || contains(m, partial) ? REDACTED : partial;
+}
+
+/**
+ * A JSON string token that carries a value, written back: scrubbed, or `"[REDACTED]"` when the scrub leaves a
+ * spelling in the text or in the escaped form written back.
+ */
+function writeBack(m: Matcher, value: string): string {
+  const whole = JSON.stringify(REDACTED);
+  const partial = replaceForms(m, value);
+  if (partial === value || contains(m, partial)) return whole;
+  const written = JSON.stringify(partial);
+  return contains(m, written.slice(1, -1)) ? whole : written;
 }
 
 /**
@@ -560,14 +708,6 @@ export interface EchoRedactor {
    * (or no value was given); null when the text is not JSON.
    */
   jsonText(text: string): string | null;
-  /**
-   * Whether the output of `jsonText` still carries a value: one spelled partly by the JSON structure, across tokens,
-   * with the contents of the tokens escaped or not. Only a value with a double quote can leave a string token in a
-   * decoded spelling (see `Matcher.quoted`); any other value can span tokens only as written (`true`, `1234,5678`), so
-   * its needles are looked for as they are, without case and with "+" read as a space. A value with a double quote
-   * gets the full check, with every decoding, which costs a pass over the whole result.
-   */
-  leftOver(json: string): boolean;
 }
 
 const NO_VALUES: EchoRedactor = {
@@ -575,7 +715,6 @@ const NO_VALUES: EchoRedactor = {
   text: (t) => t,
   json: (v) => v,
   jsonText: (t) => t,
-  leftOver: () => false,
 };
 
 export function echoRedactor(values: readonly string[]): EchoRedactor {
@@ -587,15 +726,13 @@ export function echoRedactor(values: readonly string[]): EchoRedactor {
     text: (t, holds) => scrub(m, t, holds),
     json: (v) => redactValue(m, v),
     jsonText: (t) => redactJsonText(m, t),
-    leftOver: (json) => {
-      if (m.quoted) return contains(m, json);
-      const lower = m.spaced ? json.toLowerCase().replace(/\+/g, ' ') : json.toLowerCase();
-      return (m.spaced ?? m.needles).some((n) => lower.includes(n));
-    },
   };
 }
 
-/** An echoed value is replaced literally, URL-encoded, JSON-escaped and as base64; empty values are ignored. */
+/**
+ * An echoed value is replaced as it is, URL-encoded, JSON-escaped and as base64, in the spellings `contains`
+ * describes; empty values are ignored.
+ */
 export function redactEcho(text: string, values: readonly string[]): string {
   return echoRedactor(values).text(text);
 }

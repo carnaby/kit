@@ -17,6 +17,17 @@ const pythonQuote = (s: string) =>
     })
     .join('');
 
+/** A seeded generator, so a failure repeats. */
+function random(seed: number): () => number {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 describe('echo redaction', () => {
   it('catches the value in every spelling and keeps the rest', () => {
     const value = 'a+b/c=d%e-token';
@@ -24,7 +35,6 @@ describe('echo redaction', () => {
       value,
       value.toUpperCase(),
       encodeURIComponent(value),
-      encodeURIComponent(encodeURIComponent(value)),
       new URLSearchParams({ v: value }).toString().slice(2),
       JSON.stringify(value).slice(1, -1).replace('/', '\\/'),
       Buffer.from(`u:${value}`).toString('base64'),
@@ -61,7 +71,6 @@ describe('echo redaction', () => {
       lowerHex: `q=${encodeURIComponent(VALUE).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())}`,
       form: new URLSearchParams({ q: VALUE }).toString(),
       pythonQuote: `/echo?q=${pythonQuote(VALUE)}`,
-      doubleEncoded: `next=${encodeURIComponent(`https://x.example/?q=${encodeURIComponent(VALUE)}`)}`,
       upperCase: `TOKEN=${VALUE.toUpperCase()}`,
       lowerCase: `token=${VALUE.toLowerCase()}`,
       base64: Buffer.from(VALUE).toString('base64'),
@@ -136,20 +145,29 @@ describe('echo redaction', () => {
     // Every byte as %XX, so it is none of the forms replaced in place and only decoding finds it.
     const once = Buffer.from(value, 'utf8').toString('hex').replace(/../g, '%$&');
     expect(redactEcho(`x ${once} y`, [value])).toBe(R);
-    expect(redactEcho(`x ${encodeURIComponent(once)} y`, [value])).toBe(R);
   });
 
-  it('replaces a whole string that changes length when lowercased, so no part of a value is left', () => {
-    // Positions in the lowercase copy shift by one for each U+0130 before the value.
-    expect(redactEcho('\u0130\u0130\u0130 token-12345 tail', ['token-12345'])).toBe(R);
+  it('replaces a value in place next to letters whose lowercase is longer', () => {
+    // U+0130 lowercases to two characters; letters are compared one for one, so positions still line up.
+    expect(redactEcho('\u0130\u0130 token-12345 tail', ['token-12345'])).toBe(`\u0130\u0130 ${R} tail`);
+    // Sigma and final sigma are the same letter.
+    expect(redactEcho('KEY \u03a3\u03a3-12345678', ['key \u03c3\u03c2-12345678'])).toBe(R);
   });
 
-  it('catches a value JSON-escaped more than once in text', () => {
+  it('finds a value that starts inside a partial match of itself or ends inside another value', () => {
+    // The search falls back from "aa" to "a" when "a" comes instead of "b".
+    expect(redactEcho('key aaab-123456 tail', ['aab-123456'])).toBe(`key a${R} tail`);
+    // The second value ends while the text still follows the first one.
+    expect(redactEcho('zzab-1234567 tail', ['zzab-1234567890', 'ab-1234567'])).toBe(`zz${R} tail`);
+  });
+
+  it('catches a value JSON-escaped once in text, but not twice', () => {
     const value = 'nested/tok+en=1';
-    const once = JSON.stringify({ k: value }).replace('/', '\\/');
-    const thrice = JSON.stringify(JSON.stringify(once));
-    expect(redactEcho(`body ${thrice}`, [value])).toBe(R);
-    expect(redactEcho(`body ${JSON.stringify(once.replace('+', '\\u002b'))}`, [value])).toBe(R);
+    const once = JSON.stringify({ k: value }).replace('/', '\\/').replace('+', '\\u002b');
+    expect(redactEcho(`body ${once}`, [value])).toBe(R);
+    // Outside the bound: documented in the README and in redact-contract.test.ts.
+    const twice = `body ${JSON.stringify(once)}`;
+    expect(redactEcho(twice, [value])).toBe(twice);
   });
 });
 
@@ -182,16 +200,6 @@ describe('redactEchoJson on any value', () => {
 });
 
 describe('redaction of JSON text', () => {
-  /** A seeded generator, so a failure repeats. */
-  function random(seed: number): () => number {
-    let a = seed;
-    return () => {
-      a = (a + 0x6d2b79f5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
   /** JSON.parse as `Response.json()` uses it: a leading byte order mark is dropped first. */
   const parse = (text: string): unknown => JSON.parse(text.replace(/^\ufeff/, ''));
   const isJson = (text: string): boolean => {
@@ -309,12 +317,16 @@ describe('redaction of JSON text', () => {
     expect(echoRedactor([value]).jsonText(text)).toBe(`["${R}",7]`);
   });
 
-  it('catches a value under four levels of JSON inside a string token', () => {
+  it('catches a value in JSON inside a string token', () => {
     const value = 'nested/tok+en=1';
-    // Each level escapes the one inside it; "/" is escaped too, as PHP does, so no level spells the value literally.
-    let level = JSON.stringify({ k: value }).replace('/', '\\/');
-    for (let i = 0; i < 4; i += 1) level = JSON.stringify(level);
-    expect(echoRedactor([value]).jsonText(`[${level},7]`)).toBe(`["${R}",7]`);
+    // "/" is escaped too, as PHP does, so neither level spells the value literally.
+    const inner = JSON.stringify({ k: value }).replace('/', '\\/');
+    expect(echoRedactor([value]).jsonText(`[${JSON.stringify(inner)},7]`)).toBe(`["${R}",7]`);
+  });
+
+  it('catches a value with a backslash written into a JSON string unescaped and partly percent-encoded', () => {
+    // The raw token percent-decoded is the value; the string it stands for (with a line feed) is not.
+    expect(echoRedactor(['k\\nA-12345678']).jsonText('["k\\n%41-12345678",7]')).toBe(`["${R}",7]`);
   });
 
   it('catches a value with a backslash written into a JSON string unescaped, and keeps the JSON valid', () => {
@@ -399,6 +411,28 @@ describe('cost of echo redaction', () => {
     }
   });
 
+  it('costs the same for a repetitive value as for a random one of the same length', () => {
+    // A substring search costs about body × value for a value like "ab" + "a" × 2046 against a run of "a": 2.3 s for
+    // 1 MB, and 33 s with a tail that makes every decoding a new string. Compared with itself, not with a clock.
+    const next = random(1201);
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const randomValue = () => Array.from({ length: 2048 }, () => alphabet[Math.floor(next() * 64)]).join('');
+    const shaped = echoRedactor(['b', 'c', 'd'].map((c) => `a${c}${'a'.repeat(2046)}`));
+    const plain = echoRedactor([randomValue(), randomValue(), randomValue()]);
+    const bodies = {
+      plain: `{"items":[{"a":"${'a'.repeat(1_000_000)}"}]}`,
+      forms: `{"items":[{"a":"${'a'.repeat(250_000)}\\\\\\\\+%2525252541"}]}`,
+    };
+    for (const [name, body] of Object.entries(bodies)) {
+      const run = (redactor: typeof shaped) => () => {
+        expect(redactor.jsonText(body)).toBe(body);
+        expect(redactor.contains(`x${body}`)).toBe(false);
+      };
+      const baseline = fastest(run(plain));
+      expect(fastest(run(shaped)), name).toBeLessThan(3 * baseline + 30);
+    }
+  }, 120_000);
+
   it('reads a long number with zeros inside in linear time, echo or not', () => {
     // A quadratic strip of trailing zeros took seconds here and hours at 5 MB.
     const text = `{"price":1.${'0'.repeat(200_000)}1,"e":1${'0'.repeat(200_000)}1e5}`;
@@ -415,21 +449,22 @@ describe('cost of echo redaction', () => {
     ).toBeLessThan(300);
   });
 
-  it('stops decoding a spelling once it is shorter than every value', () => {
-    // Every string decodes through all JSON and percent levels; none can hold a value of 11 characters or more. This
-    // shape took 3.8 s before; it is the costliest per byte we know, about 0.6 s here, so the bound leaves room for
-    // a slow runner.
+  it('searches a string a bounded number of times, whatever its escapes', () => {
+    // Every string decodes in each spelling. Decoded round after round, this shape took 3.8 s in 0.1.0 and 0.6 s in
+    // 0.1.1; the bound leaves room for a slow runner.
     const unit = JSON.stringify('%2525252541+\\\\n');
     const text = `[${`${unit},`.repeat(Math.floor((2 * 1024 * 1024) / (unit.length + 1)))}0]`;
     const redactor = echoRedactor(['12345678901', 'sk live abcdefgh']);
-    expect(fastest(() => expect(redactor.jsonText(text)).toBe(text))).toBeLessThan(5000);
-    // The work itself, without a clock: every spelling checked is lowercased once. Thirty before, fifteen now.
-    const lowercase = vi.spyOn(String.prototype, 'toLowerCase');
+    expect(fastest(() => expect(redactor.jsonText(text)).toBe(text))).toBeLessThan(2000);
+    // The work itself, without a clock: characters read, by the scanner, the decoders and the searches. Six
+    // searches of the token and its decodings at most, so well under ten reads per character.
+    const read = vi.spyOn(String.prototype, 'charCodeAt');
     try {
-      redactor.jsonText(`[${unit}]`);
-      expect(lowercase.mock.calls.length).toBeLessThanOrEqual(16);
+      const one = `[${unit}]`;
+      redactor.jsonText(one);
+      expect(read.mock.calls.length).toBeLessThan(10 * one.length);
     } finally {
-      lowercase.mockRestore();
+      read.mockRestore();
     }
   });
 
@@ -474,7 +509,7 @@ describe('cost of echo redaction', () => {
         for (const value of ['user:pass/word', 'user_pass/word']) {
           const r = echoRedactor([value]);
           const json = r.jsonText(text);
-          if (json === null || r.leftOver(json)) throw new Error(name + ' ' + value);
+          if (json === null || r.contains(json)) throw new Error(name + ' ' + value);
           if (r.contains('x' + text)) throw new Error('text ' + name);
         }
       }
@@ -487,29 +522,6 @@ describe('cost of echo redaction', () => {
     expect(child.stderr.includes('heap out of memory'), child.stderr.slice(0, 300)).toBe(false);
     expect(child.stdout.trim(), child.stderr.slice(0, 300)).toBe('done');
   }, 130_000);
-
-  it('looks at a JSON result again only literally unless a value holds a double quote', () => {
-    // A value with ":" or "," cannot leave a string token without its quote; only a "-value needs every decoding
-    // of the whole result, which costs the memory and time of a whole-text pass.
-    const unit = JSON.stringify('a/b/c/d/'.replace(/\//g, '\\/'));
-    const text = `[${`${unit},`.repeat(20_000)}0]`;
-    for (const [value, passes] of [
-      ['user:pass,word', 1],
-      ['user"pass', 2],
-    ] as const) {
-      const redactor = echoRedactor([value]);
-      const json = redactor.jsonText(text) ?? '';
-      const lowercase = vi.spyOn(String.prototype, 'toLowerCase');
-      try {
-        expect(redactor.leftOver(json), value).toBe(false);
-        const whole = lowercase.mock.contexts.filter((s) => String(s).length > 100_000).length;
-        if (passes === 1) expect(whole, value).toBe(1);
-        else expect(whole, value).toBeGreaterThan(1);
-      } finally {
-        lowercase.mockRestore();
-      }
-    }
-  });
 
   it('decodes with loops exactly as the regular expressions did', () => {
     // The former decoders, kept here as the reference.
@@ -550,28 +562,32 @@ describe('cost of echo redaction', () => {
     }
   });
 
-  it('spends no work on the exponent of a number when no value is digits-only', () => {
-    // 1e9999 written out was checked as 1 and as many zeros as the longest value: work grew with that value.
-    const value = `${'a'.repeat(4094)}+b`;
-    const words = echoRedactor([value]);
-    const withDigits = echoRedactor([value, '12345678901']);
-    const lowercase = vi.spyOn(String.prototype, 'toLowerCase');
-    try {
-      words.jsonText('[1e9999,1e9999]');
-      const chars = lowercase.mock.contexts.reduce<number>((sum, s) => sum + String(s).length, 0);
-      expect(chars).toBeLessThan(100);
-    } finally {
-      lowercase.mockRestore();
+  it('checks a number with a huge exponent without reading its zeros, whatever the values', () => {
+    // 1e9999 written out was searched as 1 and as many zeros as the longest digits-only value: with a value of 4096
+    // digits, every such number cost 4097 characters, 10 s for 5 MB of them.
+    const long = `1${'2'.repeat(4094)}3`;
+    const zeros = `1${'0'.repeat(4095)}`;
+    for (const values of [[`${'a'.repeat(4094)}+b`], [long, '12345678901'], [zeros]]) {
+      const redactor = echoRedactor(values);
+      const read = vi.spyOn(String.prototype, 'charCodeAt');
+      try {
+        redactor.jsonText('[1e9999,1.5e9999,7]');
+        expect(read.mock.calls.length, values[0]?.slice(0, 12)).toBeLessThan(500);
+      } finally {
+        read.mockRestore();
+      }
     }
-    // With a digits-only value, no more zeros than that value is long.
-    const counted = vi.spyOn(String.prototype, 'toLowerCase');
-    try {
-      withDigits.jsonText('[1e9999]');
-      const longest = Math.max(...counted.mock.contexts.map((s) => String(s).length));
-      expect(longest).toBeLessThanOrEqual(12);
-    } finally {
-      counted.mockRestore();
-    }
+    // The answers stay those of the digits written out.
+    expect(echoRedactor([zeros]).jsonText('[1e9999,1e4094,1e4095,2e4095,7]')).toBe(
+      `["${R}",1e4094,"${R}",2e4095,7]`,
+    );
+    expect(echoRedactor(['12345678900']).jsonText('[1.23456789e10,1.23456789e9,1234567890.0e1]')).toBe(
+      `["${R}",1.23456789e9,"${R}"]`,
+    );
+    expect(echoRedactor(['00000000']).jsonText('[1e8,1e7,100000000]')).toBe(`["${R}",1e7,"${R}"]`);
+    // Inside the digits of a number a double cannot hold, and not where the digits only share a part of the value.
+    expect(echoRedactor(['12345678901']).jsonText('[1.2345678901999999999e30,7]')).toBe(`["${R}",7]`);
+    expect(echoRedactor(['1234500']).jsonText('[1.23456e7,1.2345e6]')).toBe(`[1.23456e7,"${R}"]`);
   });
 
   it('builds a redactor for tens of thousands of values', () => {

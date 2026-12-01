@@ -1186,10 +1186,6 @@ describe('echo redaction of JSON bodies', () => {
       '/unicode': JSON.stringify([
         { id: 1, request: authorization.replace('+', '\\u002b').replace('=', '\\u003d') },
       ]),
-      // Three levels deep, "/" escaped on the innermost one: the token is escaped three times over on the wire.
-      '/triple': JSON.stringify([
-        { id: 1, request: JSON.stringify({ inner: authorization.replace('/', '\\/') }) },
-      ]),
     };
     const server = await bodyServer(bodies);
     for (const path of Object.keys(bodies)) {
