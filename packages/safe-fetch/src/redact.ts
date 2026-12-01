@@ -44,28 +44,20 @@ function grown<T extends Int32Array | Uint16Array | Uint8Array>(array: T, need: 
   return bigger;
 }
 
-/** A 32-bit mix of a node and a unit, for the edge table (murmur3's finaliser). */
-function mix(node: number, unit: number): number {
-  let h = Math.imul(node ^ Math.imul(unit, 0x9e3779b1), 0x85ebca6b);
-  h ^= h >>> 13;
-  h = Math.imul(h, 0xc2b2ae35);
-  return h ^ (h >>> 16);
-}
-
 /**
  * Aho–Corasick over a set of needles, compared after `fold`. A search is one pass over the text whatever the needles
  * look like: a substring search per needle costs about text × needle for a repetitive needle ("ab" + "a" × 2046
- * against a run of "a"). Every edge is in one open-addressing table keyed by its parent and unit (the root's ASCII
- * edges in a direct table), so a step costs the same however many children a node has; failure links are set in
- * order of depth. Building costs time and about 30 bytes per character of the needles, so it grows with their total
- * length, not faster.
+ * against a run of "a"). The trie is built from the needles sorted, so each node's children are contiguous and sorted
+ * by unit and a step is a binary search among them (the root's ASCII children in a direct table): nothing in the
+ * values can steer it, and a step costs at most about 16 comparisons however many values there are. Failure links are
+ * set in order of depth. Building costs the sort, and about 20 bytes per character of the needles.
  */
 class Automaton {
   readonly #rootAscii = new Int32Array(128);
-  /** The edge table: a child per slot, 0 for an empty one; the edge into a child is (`#parent`, `#unit`). */
-  #slots = new Int32Array(16);
-  #parent = new Int32Array(64);
-  #unit = new Uint16Array(64);
+  /** Node `n`'s children are `#childList[#childStart[n] .. #childStart[n + 1]]`, sorted by `#childUnit`. */
+  readonly #childStart: Int32Array;
+  readonly #childList: Int32Array;
+  readonly #childUnit: Uint16Array;
   readonly #fail: Int32Array;
   /** The length of the longest needle that ends at this node (as a suffix of its path); 0 for none. */
   readonly #out: Int32Array;
@@ -74,43 +66,72 @@ class Automaton {
 
   constructor(needles: readonly string[]) {
     const f = fold();
-    let nodes = 1;
-    let edges = 0;
-    let depth = new Int32Array(64);
-    let ends = new Uint8Array(64);
+    const folded: string[] = [];
     let shortest = Number.POSITIVE_INFINITY;
     let longest = 0;
     for (const needle of needles) {
       if (needle.length === 0) continue;
+      // Unit by unit, not through a decoder: a lone surrogate must stay as it is.
+      const units: number[] = [];
+      const pieces: string[] = [];
+      for (let i = 0; i < needle.length; i += 1) {
+        units.push(f[needle.charCodeAt(i)] as number);
+        if (units.length === 4096) pieces.push(String.fromCharCode(...units.splice(0)));
+      }
+      pieces.push(String.fromCharCode(...units));
+      folded.push(pieces.join(''));
       shortest = Math.min(shortest, needle.length);
       longest = Math.max(longest, needle.length);
-      let node = 0;
-      for (let i = 0; i < needle.length; i += 1) {
-        const unit = f[needle.charCodeAt(i)] as number;
-        let child = this.#child(node, unit);
-        if (child === 0) {
-          child = nodes;
-          nodes += 1;
-          this.#parent = grown(this.#parent, nodes);
-          this.#unit = grown(this.#unit, nodes);
-          depth = grown(depth, nodes);
-          ends = grown(ends, nodes);
-          this.#parent[child] = node;
-          this.#unit[child] = unit;
-          depth[child] = (depth[node] as number) + 1;
-          if (node === 0 && unit < 128) {
-            this.#rootAscii[unit] = child;
-          } else {
-            edges += 1;
-            if (2 * edges > this.#slots.length) this.#rehash(this.#slots.length * 2);
-            this.#place(child);
-          }
-        }
-        node = child;
-      }
-      ends[node] = 1;
     }
     this.shortest = shortest;
+    // Sorted by code unit: needles that share a prefix are neighbours, and a node's children are made in order.
+    folded.sort();
+    let parent = new Int32Array(64);
+    let unit = new Uint16Array(64);
+    let depth = new Int32Array(64);
+    let ends = new Uint8Array(64);
+    const path = new Int32Array(longest + 1);
+    let nodes = 1;
+    let previous = '';
+    for (const needle of folded) {
+      let common = 0;
+      const limit = Math.min(needle.length, previous.length);
+      while (common < limit && needle.charCodeAt(common) === previous.charCodeAt(common)) common += 1;
+      for (let i = common; i < needle.length; i += 1) {
+        const node = nodes;
+        nodes += 1;
+        parent = grown(parent, nodes);
+        unit = grown(unit, nodes);
+        depth = grown(depth, nodes);
+        ends = grown(ends, nodes);
+        parent[node] = path[i] as number;
+        unit[node] = needle.charCodeAt(i);
+        depth[node] = i + 1;
+        path[i + 1] = node;
+      }
+      ends[path[needle.length] as number] = 1;
+      previous = needle;
+    }
+    // Children grouped by parent, in the order they were made, which is the order of their units.
+    this.#childStart = new Int32Array(nodes + 1);
+    for (let node = 1; node < nodes; node += 1) {
+      const p = (parent[node] as number) + 1;
+      this.#childStart[p] = (this.#childStart[p] as number) + 1;
+    }
+    for (let node = 1; node <= nodes; node += 1) {
+      this.#childStart[node] = (this.#childStart[node] as number) + (this.#childStart[node - 1] as number);
+    }
+    this.#childList = new Int32Array(Math.max(nodes - 1, 1));
+    this.#childUnit = new Uint16Array(Math.max(nodes - 1, 1));
+    const next = this.#childStart.slice(0, nodes);
+    for (let node = 1; node < nodes; node += 1) {
+      const p = parent[node] as number;
+      const at = next[p] as number;
+      next[p] = at + 1;
+      this.#childList[at] = node;
+      this.#childUnit[at] = unit[node] as number;
+      if (p === 0 && (unit[node] as number) < 128) this.#rootAscii[unit[node] as number] = node;
+    }
     // Nodes in order of depth (a counting sort), so each node's failure link is set before its children's.
     const counts = new Int32Array(longest + 2);
     for (let node = 1; node < nodes; node += 1) {
@@ -128,36 +149,26 @@ class Automaton {
     this.#out = new Int32Array(nodes);
     for (let k = 0; k < nodes - 1; k += 1) {
       const node = order[k] as number;
-      const parent = this.#parent[node] as number;
-      const fail = parent === 0 ? 0 : this.#step(this.#fail[parent] as number, this.#unit[node] as number);
+      const p = parent[node] as number;
+      const fail = p === 0 ? 0 : this.#step(this.#fail[p] as number, unit[node] as number);
       this.#fail[node] = fail;
       this.#out[node] = ends[node] === 1 ? (depth[node] as number) : (this.#out[fail] as number);
     }
   }
 
-  #place(child: number): void {
-    const mask = this.#slots.length - 1;
-    let slot = mix(this.#parent[child] as number, this.#unit[child] as number) & mask;
-    while (this.#slots[slot] !== 0) slot = (slot + 1) & mask;
-    this.#slots[slot] = child;
-  }
-
-  #rehash(size: number): void {
-    const old = this.#slots;
-    this.#slots = new Int32Array(size);
-    for (const child of old) if (child !== 0) this.#place(child);
-  }
-
   /** The child of `node` along `unit`; 0 when there is none. */
   #child(node: number, unit: number): number {
     if (node === 0 && unit < 128) return this.#rootAscii[unit] as number;
-    const mask = this.#slots.length - 1;
-    let slot = mix(node, unit) & mask;
-    for (;;) {
-      const child = this.#slots[slot] as number;
-      if (child === 0 || (this.#parent[child] === node && this.#unit[child] === unit)) return child;
-      slot = (slot + 1) & mask;
+    let low = this.#childStart[node] as number;
+    let high = (this.#childStart[node + 1] as number) - 1;
+    while (low <= high) {
+      const middle = (low + high) >>> 1;
+      const at = this.#childUnit[middle] as number;
+      if (at === unit) return this.#childList[middle] as number;
+      if (at < unit) low = middle + 1;
+      else high = middle - 1;
     }
+    return 0;
   }
 
   /** The node after reading `unit` at `node`, following failure links; the root when no needle goes on. */
@@ -373,26 +384,31 @@ class Pieces {
  * found in a decoded spelling back in the text.
  */
 class Origins {
-  /** Where each run starts in the decoded string and in the original. */
-  readonly #at: number[] = [];
-  readonly #from: number[] = [];
+  /** Where each run starts in the decoded string and in the original, in typed arrays: off the heap, 12 bytes a run. */
+  #at = new Int32Array(64);
+  #from = new Int32Array(64);
   /** Where a decoded run ends in the original; -1 for a copied run. */
-  readonly #to: number[] = [];
+  #to = new Int32Array(64);
+  #runs = 0;
   #length = 0;
 
   copy(from: number, length: number): void {
-    if (length === 0) return;
-    this.#at.push(this.#length);
-    this.#from.push(from);
-    this.#to.push(-1);
-    this.#length += length;
+    if (length > 0) this.#add(from, -1, length);
   }
 
   decoded(from: number, to: number, length: number): void {
-    if (length === 0) return;
-    this.#at.push(this.#length);
-    this.#from.push(from);
-    this.#to.push(to);
+    if (length > 0) this.#add(from, to, length);
+  }
+
+  #add(from: number, to: number, length: number): void {
+    const run = this.#runs;
+    this.#runs += 1;
+    this.#at = grown(this.#at, this.#runs);
+    this.#from = grown(this.#from, this.#runs);
+    this.#to = grown(this.#to, this.#runs);
+    this.#at[run] = this.#length;
+    this.#from[run] = from;
+    this.#to[run] = to;
     this.#length += length;
   }
 
@@ -410,7 +426,7 @@ class Origins {
   /** The run that holds character `k` of the decoded string. */
   #run(k: number): number {
     let low = 0;
-    let high = this.#at.length - 1;
+    let high = this.#runs - 1;
     while (low < high) {
       const middle = (low + high + 1) >> 1;
       if ((this.#at[middle] as number) <= k) low = middle;
@@ -785,19 +801,32 @@ function echoSpans(m: Matcher, s: string): number[] {
     const spans = forms.spans(decoded);
     for (let k = 0; k < spans.length; k += 2) found.push(...back(spans[k] as number, spans[k + 1] as number));
   };
-  const percent = new Origins();
-  const decoded = percentDecode(s, percent);
-  if (decoded !== s) place(decoded, (start, end) => percent.range(start, end));
-  const escapes = new Origins();
-  const unescaped = unescapeJson(s, escapes);
+  // Each decoded spelling is searched first; where it came from is recorded (decoding again) only for one that
+  // holds an echo, so a large text full of escapes with an echo elsewhere costs no record of its escapes.
+  const decoded = percentDecode(s);
+  if (decoded !== s && forms.find(decoded)) {
+    const percent = new Origins();
+    percentDecode(s, percent);
+    place(decoded, (start, end) => percent.range(start, end));
+  }
+  const unescaped = unescapeJson(s);
   if (unescaped !== s) {
-    place(unescaped, (start, end) => escapes.range(start, end));
-    const inner = new Origins();
-    const both = percentDecode(unescaped, inner);
-    if (both !== unescaped) {
+    let escapes: Origins | undefined;
+    const escapesOf = (): Origins => {
+      if (escapes === undefined) {
+        escapes = new Origins();
+        unescapeJson(s, escapes);
+      }
+      return escapes;
+    };
+    if (forms.find(unescaped)) place(unescaped, (start, end) => escapesOf().range(start, end));
+    const both = percentDecode(unescaped);
+    if (both !== unescaped && forms.find(both)) {
+      const inner = new Origins();
+      percentDecode(unescaped, inner);
       place(both, (start, end) => {
         const [from, to] = inner.range(start, end);
-        return escapes.range(from, to);
+        return escapesOf().range(from, to);
       });
     }
   }
@@ -822,6 +851,10 @@ function replaceEchoes(m: Matcher, s: string): string {
   const parts: string[] = [];
   let pos = 0;
   for (let k = 0; k < spans.length; k += 2) {
+    // An echo that ends with "\" or "%" (a value that ends so) can take the start of an escape that follows it, and
+    // with it the start of another echo: the whole string goes.
+    const last = s.charCodeAt((spans[k + 1] as number) - 1);
+    if (last === 0x5c || last === 0x25) return REDACTED;
     parts.push(s.slice(pos, spans[k]), REDACTED);
     pos = spans[k + 1] as number;
   }
@@ -898,12 +931,11 @@ let last: { values: readonly string[]; redactor: EchoRedactor } | undefined;
  * copy of a set) reuses the redactor built for them: building costs in proportion to their total length.
  */
 export function redactEcho(text: string, values: readonly string[]): string {
-  const same =
-    last !== undefined &&
-    last.values.length === values.length &&
-    values.every((v, i) => v === (last as { values: readonly string[] }).values[i]);
-  if (!same) last = { values: [...values], redactor: echoRedactor(values) };
-  return (last as { redactor: EchoRedactor }).redactor.text(text);
+  // Indexed, not every(): a hole of a sparse array is compared too.
+  let same = last !== undefined && last.values.length === values.length;
+  for (let i = 0; same && i < values.length; i += 1) same = values[i] === last?.values[i];
+  if (!same || last === undefined) last = { values: Array.from(values), redactor: echoRedactor(values) };
+  return last.redactor.text(text);
 }
 
 /** Replaces echoed values in parsed JSON: keys, strings, and numbers that spell a digits-only value. */

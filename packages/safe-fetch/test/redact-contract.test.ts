@@ -255,6 +255,8 @@ describe('echo redaction contract', () => {
       return res.text();
     };
     expect(nested(over).length).toBeLessThan(64 * 1024 + 16 * DIGITS.length);
+    // Nothing echoed: still cut at 64 kB.
+    expect(Buffer.byteLength(await fetchError(0, 'unrelated-secret-1'))).toBe(64 * 1024);
     expect(await fetchError(0, value)).not.toContain('live');
     expect(await fetchError(1, DIGITS)).not.toContain('1.2345678901e10');
     // Documented miss: a body cut at 64 kB is not JSON, so only the text spellings are looked for.

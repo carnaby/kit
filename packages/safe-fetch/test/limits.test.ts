@@ -1206,7 +1206,9 @@ describe('echo redaction of JSON bodies', () => {
         const label = `${path}${query} ${limits}`;
         const text = await fetchText(`${server.origin}${path}${query}`, TOKEN, limits);
         expect(text, label).not.toContain('sk_live');
-        expect(JSON.parse(text)[0].request, label).toContain(R);
+        expect(JSON.parse(text), label).toEqual([
+          { id: 1, request: JSON.stringify({ authorization: `Bearer ${R}` }) },
+        ]);
       }
     }
   });

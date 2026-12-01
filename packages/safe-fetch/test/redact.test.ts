@@ -196,6 +196,24 @@ describe('echo redaction', () => {
     expect(redactEcho('x=%C3%A9%42%43%44%45%46%47%48%49 y', ['BCDEFGHI'])).toBe(`x=${R} y`);
   });
 
+  it('replaces the whole string when an echo ends with a backslash or a percent sign', () => {
+    const bs = String.fromCharCode(92);
+    const u = (c: string) => `${bs}u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    // The first value's last backslash starts the second value's first escape.
+    const values = [`key"12345678${bs}`, `\u00e9secret-9999${bs}`];
+    expect(redactEcho(`error key"12345678${bs}${u('\u00e9')}secret-9999${bs}${bs} end`, values)).toBe(R);
+    // One value, as it is and then with every character escaped.
+    const value = `tok-12345678${bs}`;
+    expect(redactEcho(`error ${value}${[...value].map(u).join('')} end`, [value])).toBe(R);
+  });
+
+  it('keeps the larger end when echoes found in different spellings overlap', () => {
+    const bs = String.fromCharCode(92);
+    // The short value is in the text as it is, inside the long one's escaped spelling.
+    const text = `e: xx${bs}u005forg_1234_super${bs}/secret=key_9999 end`;
+    expect(redactEcho(text, ['_1234_super', 'xx_org_1234_super/secret=key_9999'])).toBe(`e: ${R} end`);
+  });
+
   it('replaces runs of overlapping values as one', () => {
     expect(redactEcho('xab-cd tail', ['xab-cd', 'ab', '-c'])).toBe(`${R} tail`);
   });
@@ -683,7 +701,77 @@ describe('cost of echo redaction', () => {
       () => echoRedactor(firsts),
       () => echoRedactor(randoms),
     );
-    expect(own).toBeLessThan(3 * shared + 30);
+    // Building is about 1.75 times as costly for these by nature; four times leaves room for a slow runner.
+    expect(own).toBeLessThan(4 * shared + 30);
+  }, 60_000);
+
+  it('does not reuse the redaction for a different list of the same length', () => {
+    expect(redactEcho('x alpha-secret-1 y', ['alpha-secret-1', 'beta-secret-22'])).toBe(`x ${R} y`);
+    // A sparse array: its holes are not the old strings.
+    expect(redactEcho('x alpha-secret-1 y', new Array(2))).toBe('x alpha-secret-1 y');
+    // The same array changed in place.
+    const values = ['alpha-secret-1'];
+    expect(redactEcho('x alpha-secret-1 y', values)).toBe(`x ${R} y`);
+    values[0] = 'gamma-secret-333';
+    expect(redactEcho('x alpha-secret-1 y', values)).toBe('x alpha-secret-1 y');
+  });
+
+  it('decodes and places back a 5 MB text full of escapes with an echo in a 64 MB heap', () => {
+    // Where every decoded character came from was recorded for every spelling, in arrays on the heap: 580 MB of RSS,
+    // and a process with a heap of 192 MB died.
+    const source = pathToFileURL(fileURLToPath(new URL('../src/redact.ts', import.meta.url))).href;
+    const script = `const { echoRedactor } = await import(${JSON.stringify(source)});
+      const bs = String.fromCharCode(92);
+      const unit = bs + 'n%41';
+      const text = unit.repeat(Math.floor((5 * 1024 * 1024) / unit.length)) + ' key sk_live_12345678 end';
+      const out = echoRedactor(['sk_live_12345678']).text(text);
+      if (!out.endsWith(' key [REDACTED] end') || out.length < text.length - 20) throw new Error('not placed');
+      console.log('done');`;
+    const child = spawnSync(
+      process.execPath,
+      ['--max-old-space-size=64', '--input-type=module', '--eval', script],
+      { encoding: 'utf8', timeout: 120_000 },
+    );
+    expect(child.stderr.includes('heap out of memory'), child.stderr.slice(0, 300)).toBe(false);
+    expect(child.stdout.trim(), child.stderr.slice(0, 300)).toBe('done');
+  }, 130_000);
+
+  it('costs the same for a value crafted against a fixed hash of the trie edges', () => {
+    // 0.1.2's first automaton kept its edges in a linear-probing table hashed by (node, unit) with this function: a
+    // value could put all its edges in one run of slots, and a text that missed at the run's start probed the whole
+    // run for every character (2.3 s per MB for 4,096 units). The search must not depend on anything a value steers.
+    const mix = (node: number, unit: number) => {
+      let h = Math.imul(node ^ Math.imul(unit, 0x9e3779b1), 0x85ebca6b);
+      h ^= h >>> 13;
+      h = Math.imul(h, 0xc2b2ae35);
+      return h ^ (h >>> 16);
+    };
+    const mask = 262_143; // The table size that 4,096 units of CJK and their base64 needed.
+    const probe = 0x4e00;
+    const start = mix(0, probe) & mask;
+    let filled = 0;
+    let crafted = '';
+    for (let parent = 0; parent < 4096; parent += 1) {
+      let chosen = 0x4e01 + ((parent * 7) % 20_000);
+      for (let unit = 0x4e01; unit < 0x9fff; unit += 1) {
+        if ((((mix(parent, unit) & mask) - start) & mask) <= filled) {
+          chosen = unit;
+          filled += 1;
+          break;
+        }
+      }
+      crafted += String.fromCharCode(chosen);
+    }
+    const next = random(1203);
+    const plain = Array.from({ length: 4096 }, () =>
+      String.fromCharCode(0x4e01 + Math.floor(next() * 20_000)),
+    ).join('');
+    const text = String.fromCharCode(probe).repeat(200_000);
+    const [steered, baseline] = fastestPair(
+      () => expect(echoRedactor([crafted]).contains(text)).toBe(false),
+      () => expect(echoRedactor([plain]).contains(text)).toBe(false),
+    );
+    expect(steered).toBeLessThan(3 * baseline + 30);
   }, 60_000);
 
   it('builds the redaction for a list of values once while the list stays the same', () => {
@@ -697,6 +785,16 @@ describe('cost of echo redaction', () => {
     } finally {
       from.mockRestore();
     }
+  });
+
+  it('checks the zeros a digits-only value wants, the fewest of its spellings', () => {
+    // Past the digits a double keeps, so only the digits before the zeros and the count of zeros can match.
+    const head = '123456789012345678901';
+    // Two values with the same digits before their zeros: a number with two zeros spells the first.
+    const two = echoRedactor([`${head}00`, `${head}0000`]);
+    expect(two.jsonText('[1.23456789012345678901e22,7]')).toBe(`["${R}",7]`);
+    // A value with leading zeros: its significant digits are a spelling of their own.
+    expect(echoRedactor([`00${head}000`]).jsonText('[1.23456789012345678901e23,7]')).toBe(`["${R}",7]`);
   });
 
   it('checks a number against many long digits-only values in time that does not grow with their number', () => {

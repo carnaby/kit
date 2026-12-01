@@ -194,7 +194,7 @@ async function truncatedErrorBody(
   if (!redactor.contains(text)) return bytes.subarray(0, limit);
   const redacted = redactor.text(text);
   if (redacted === REDACTED) return withinLimit(redacted, limit);
-  return cutBytes(redacted, cut ? Math.min(limit, Buffer.byteLength(redacted, 'utf8') - slack) : limit);
+  return cutBytes(redacted, Math.min(limit, Buffer.byteLength(redacted, 'utf8') - slack));
 }
 
 /**
