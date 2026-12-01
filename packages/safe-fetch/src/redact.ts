@@ -238,6 +238,11 @@ interface Matcher {
    * redaction. Built on the first echo.
    */
   forms(): Automaton;
+  /**
+   * Whether some value holds "%" or a backslash, the characters that start an escape. An echo of such a value can take
+   * the start of an escape that a following echo begins with, so no echo of any value is replaced in place.
+   */
+  escapes: boolean;
   /** The needles made of digits only, for numbers whose trailing zeros are not written out; null when there is none. */
   digits: DigitHeads | null;
 }
@@ -323,6 +328,7 @@ function matcher(values: readonly string[]): Matcher {
       );
       return forms;
     },
+    escapes: values.some((v) => v.includes('%') || v.includes('\\')),
     digits,
   };
 }
@@ -848,13 +854,10 @@ function echoSpans(m: Matcher, s: string): number[] {
 function replaceEchoes(m: Matcher, s: string): string {
   const spans = echoSpans(m, s);
   if (spans.length === 0) return s;
+  if (m.escapes) return REDACTED;
   const parts: string[] = [];
   let pos = 0;
   for (let k = 0; k < spans.length; k += 2) {
-    // An echo that ends with "\" or "%" (a value that ends so) can take the start of an escape that follows it, and
-    // with it the start of another echo: the whole string goes.
-    const last = s.charCodeAt((spans[k + 1] as number) - 1);
-    if (last === 0x5c || last === 0x25) return REDACTED;
     parts.push(s.slice(pos, spans[k]), REDACTED);
     pos = spans[k + 1] as number;
   }

@@ -18,8 +18,9 @@ Echo redaction searches in linear time and covers a bounded set of spellings.
   JSON escaped twice in text, three JSON levels deep) are no longer decoded. The README lists what is and is not
   redacted, and `redact-contract.test.ts` tests both sides.
 - An echo in an encoded spelling is replaced in place like a plain one. An encoded echo that overlaps a plain one,
-  or a value that starts another value, is no longer left partly readable. An echo that ends with `\` or `%` (a
-  value that ends so) replaces the whole string, since it can take the start of an escape that follows.
+  or a value that starts another value, is no longer left partly readable. When a value holds `%` or a backslash,
+  every echo replaces its whole string (in a JSON body, its token): an echo of such a value can take the start of an
+  escape that another echo begins with.
 - An error body over 64 kB that is read whole (within the slack read past the limit) is redacted as a whole body,
   as JSON when it is JSON, before it is cut. A longer one is cut first and redacted as text.
 - A value next to a letter whose lowercase is longer (`İ`) is replaced in place instead of replacing the whole

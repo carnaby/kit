@@ -603,7 +603,7 @@ describe('limits, errors and echo redaction', () => {
     expect(await response.text()).toBe(raw);
   });
 
-  it('redacts a value with a quote and a backslash in a response, also in broken JSON', async () => {
+  it('replaces the whole text of a response that echoes a value with a backslash, also broken JSON', async () => {
     const value = 'ab"cd\\ef-token-123';
     const escaped = JSON.stringify(value).slice(1, -1);
     const server = await startServer((req, res) => {
@@ -619,11 +619,11 @@ describe('limits, errors and echo redaction', () => {
     const broken = await (
       await safeFetch(`${server.origin}/broken-json`, undefined, { privateHosts: LOCAL, credentials })
     ).text();
-    expect(broken).toBe(`{"echo":"${R}","truncated`);
+    expect(broken).toBe(R);
     const text = await (
       await safeFetch(`${server.origin}/text`, undefined, { privateHosts: LOCAL, credentials })
     ).text();
-    expect(text).toBe(`invalid key "${R}" (escaped) or ${R} (raw)`);
+    expect(text).toBe(R);
     const streamed = await (
       await safeFetch(`${server.origin}/text`, undefined, {
         privateHosts: LOCAL,
@@ -631,7 +631,7 @@ describe('limits, errors and echo redaction', () => {
         limits: 'streaming',
       })
     ).text();
-    expect(streamed).toBe(`invalid key "${R}" (escaped) or ${R} (raw)`);
+    expect(streamed).toBe(R);
   });
 
   it('returns a global Response without url and with redacted headers in streaming 2xx', async () => {

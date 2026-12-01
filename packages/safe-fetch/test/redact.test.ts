@@ -45,7 +45,9 @@ describe('echo redaction', () => {
       expect(out, form).not.toContain(form);
       expect(out, form).toContain(R);
     }
-    expect(redactEcho(`id=${value}&ok=1`, [value])).toBe(`id=${R}&ok=1`);
+    // A value with "%" goes whole (see below); one without is replaced in place.
+    expect(redactEcho(`id=${value}&ok=1`, [value])).toBe(R);
+    expect(redactEcho('id=tok+en/1=x&ok=1', ['tok+en/1=x'])).toBe(`id=${R}&ok=1`);
     expect(redactEcho('nothing here', [value])).toBe('nothing here');
     expect(redactEcho('anything', [''])).toBe('anything');
     expect(
@@ -57,12 +59,10 @@ describe('echo redaction', () => {
     });
   });
 
-  it('redacts a value with a quote and a backslash in its JSON-escaped form', () => {
+  it('redacts a value with a quote and a backslash in its JSON-escaped form, replacing the whole string', () => {
     const value = 'ab"cd\\ef-token-123';
-    expect(redactEcho('{"x":"ab\\"cd\\\\ef-token-123"}', [value])).toBe(`{"x":"${R}"}`);
-    expect(redactEcho('note: ab\\"CD\\\\ef-token-123 and \\u0061b\\"cd\\\\ef-token-123', [value])).toBe(
-      `note: ${R} and ${R}`,
-    );
+    expect(redactEcho('{"x":"ab\\"cd\\\\ef-token-123"}', [value])).toBe(R);
+    expect(redactEcho('note: ab\\"CD\\\\ef-token-123 and \\u0061b\\"cd\\\\ef-token-123', [value])).toBe(R);
     expect(redactEcho('a \\\\"literal\\" b', [value])).toBe('a \\\\"literal\\" b');
   });
 
@@ -196,7 +196,26 @@ describe('echo redaction', () => {
     expect(redactEcho('x=%C3%A9%42%43%44%45%46%47%48%49 y', ['BCDEFGHI'])).toBe(`x=${R} y`);
   });
 
-  it('replaces the whole string when an echo ends with a backslash or a percent sign', () => {
+  it('replaces the whole string when a value holds a backslash or a percent sign', () => {
+    const bs = String.fromCharCode(92);
+    const e9 = String.fromCharCode(0xe9);
+    // An echo of such a value can take the start of an escape that the next echo begins with; a decoded spelling
+    // can then stretch the first echo past that character, so where its span ends does not tell.
+    const cases: [string[], string][] = [
+      [['tok/12345678%', '25*secret-9999'], 'error tok/12345678%25%2Asecret-9999 end'],
+      [
+        [`tok-12345678${bs}`, `u005c-secret-9999${e9}`],
+        `error tok-12345678${bs}u005c-secret-9999${bs}u00e9 end`,
+      ],
+      [['tok/12345678%2', '52*secret-9999'], 'error tok/12345678%252%2Asecret-9999 end'],
+    ];
+    for (const [values, text] of cases) {
+      expect(redactEcho(text, values), text).toBe(R);
+      expect(echoRedactor(values).jsonText(JSON.stringify({ error: text })), text).toBe(`{"error":"${R}"}`);
+    }
+  });
+
+  it('replaces the whole string when an echo ends with a backslash', () => {
     const bs = String.fromCharCode(92);
     const u = (c: string) => `${bs}u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
     // The first value's last backslash starts the second value's first escape.
