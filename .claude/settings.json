@@ -1,0 +1,13 @@
+{
+  "enabledPlugins": {
+    "cowork-plugin-management@synced": false
+  },
+  "permissions": {
+    "deny": ["Artifact", "ArtifactComments", "ArtifactData"]
+  },
+  "skillOverrides": {
+    "artifact-design": "off",
+    "artifact-diagramming": "off",
+    "artifact-capabilities": "off"
+  }
+}
