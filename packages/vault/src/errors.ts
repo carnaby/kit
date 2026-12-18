@@ -10,15 +10,30 @@ export class SecretNotFoundError extends Error {
   }
 }
 
-/** The secret's key is not configured (any more), or its row no longer matches its ciphertext. */
+/** Why a sealed value (`openValue`, `resealValue`) could not be opened. */
+export const SEALED_VALUE_UNREADABLE_REASONS = ['malformed', 'unknown_key', 'not_openable'] as const;
+export type SealedValueUnreadableReason = (typeof SEALED_VALUE_UNREADABLE_REASONS)[number];
+
+/**
+ * The secret's key is not configured (any more), or its row no longer matches its ciphertext. `reason` and `keyId`
+ * are set only for a sealed value (`openValue`, `resealValue`); the key id is not secret.
+ */
 export class SecretUnreadableError extends Error {
   readonly code = 'SECRET_UNREADABLE';
   readonly ref: string;
+  declare readonly reason?: SealedValueUnreadableReason;
+  declare readonly keyId?: string;
 
-  constructor(ref: string) {
+  constructor(ref: string, details?: { reason: SealedValueUnreadableReason; keyId?: string }) {
     super(`Secret \`${ref}\` cannot be decrypted with the configured keys; replace its value.`);
     this.name = 'SecretUnreadableError';
     this.ref = ref;
+    if (details) {
+      Object.assign(this, { reason: details.reason });
+      if (details.keyId !== undefined) {
+        Object.assign(this, { keyId: details.keyId });
+      }
+    }
   }
 }
 

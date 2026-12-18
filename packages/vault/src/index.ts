@@ -18,6 +18,8 @@ export {
 } from './credentials.ts';
 export {
   isSecretError,
+  SEALED_VALUE_UNREADABLE_REASONS,
+  type SealedValueUnreadableReason,
   SECRET_ERROR_CODES,
   SecretBindingError,
   type SecretError,
@@ -43,3 +45,11 @@ export {
   type SecretVersion,
   type SmtpTarget,
 } from './resolver.ts';
+export {
+  isSealedValue,
+  openValue,
+  resealValue,
+  type SealedValueContext,
+  sealedValueAad,
+  sealValue,
+} from './value.ts';
