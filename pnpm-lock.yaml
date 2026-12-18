@@ -30,6 +30,8 @@ importers:
         specifier: ^8.12.4
         version: 8.14.0
 
+  packages/totp: {}
+
   packages/vault:
     dependencies:
       '@carnaby/safe-fetch':
