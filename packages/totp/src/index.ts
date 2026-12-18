@@ -7,3 +7,4 @@ export {
   totpCode,
   verifyTotp,
 } from './totp.ts';
+export { totpUri } from './uri.ts';
