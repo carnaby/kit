@@ -1,5 +1,5 @@
 import type { Keyring } from './cipher.ts';
-import { SecretUnreadableError, type SealedValueUnreadableReason } from './errors.ts';
+import { type SealedValueUnreadableReason, SecretUnreadableError } from './errors.ts';
 
 /** Where a sealed value belongs: copying it to another purpose, owner or name makes it unreadable. */
 export interface SealedValueContext {

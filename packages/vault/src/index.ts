@@ -19,8 +19,8 @@ export {
 export {
   isSecretError,
   SEALED_VALUE_UNREADABLE_REASONS,
-  type SealedValueUnreadableReason,
   SECRET_ERROR_CODES,
+  type SealedValueUnreadableReason,
   SecretBindingError,
   type SecretError,
   type SecretErrorCode,
