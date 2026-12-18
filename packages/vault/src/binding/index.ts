@@ -1,3 +1,4 @@
+export { formatSecretHint, SECRET_HINT_LENGTH, SECRET_HINT_MIN_VALUE, secretHint } from './hint.ts';
 export {
   describeRequestTarget,
   HTTP_BINDING_MISMATCHES,

@@ -25,7 +25,7 @@ npm install @carnaby/vault @carnaby/safe-fetch
 | Import                   | Runs in           | Contains                                                                            |
 | ------------------------ | ----------------- | ----------------------------------------------------------------------------------- |
 | `@carnaby/vault`         | Node              | Everything below, and the binding module re-exported.                               |
-| `@carnaby/vault/binding` | Node and browsers | Binding parsing and checks, value and name validation. No imports, no Node APIs.    |
+| `@carnaby/vault/binding` | Node and browsers | Binding parsing and checks, value and name validation, hints. No Node APIs.         |
 | `@carnaby/vault/testing` | Node, in tests    | A canary value with a leak check, a fake server, a fake DNS resolver, an AAD check. |
 
 ## Keys
@@ -187,6 +187,7 @@ CREATE TABLE secrets (
   smtp_user   text,
   key_id      text NOT NULL,
   sealed      text NOT NULL,
+  hint        text, -- optional: secretHint(value, …) when the value is written; see "Showing a hint"
   CONSTRAINT secrets_http_fields CHECK (
     kind <> 'http' OR (
       origin IS NOT NULL AND path_prefix IS NOT NULL AND placement IS NOT NULL
@@ -219,6 +220,7 @@ CREATE TABLE secrets (
   smtp_user   TEXT,
   key_id      TEXT NOT NULL,
   sealed      TEXT NOT NULL,
+  hint        TEXT, -- optional, see "Showing a hint"
   CHECK (
     kind <> 'http' OR (
       origin IS NOT NULL AND path_prefix IS NOT NULL AND placement IS NOT NULL
@@ -505,13 +507,150 @@ export async function rotate(): Promise<RekeyResult['unreadable']> {
 }
 ```
 
-When no row names the old key any more, remove it from the previous keys.
+When no row names the old key any more, and no sealed single value names it either (see "Sealing a single value":
+their key id is inside the stored string, not in `key_id`), remove it from the previous keys.
+
+## Sealing a single value
+
+Some secrets never leave the application: a TOTP secret, a signing seed. They have no target to bind, so they are
+not vault rows. `sealValue` seals such a value into **one string for one text column**, with the same `Keyring`:
+
+```ts
+import { openValue, sealValue, type SealedValueContext } from '@carnaby/vault';
+
+const context: SealedValueContext = { purpose: 'app-totp-v1', owner: user.id };
+const stored = sealValue(keyring, totpSecret, context); // sv1.<keyId>.<iv>.<tag>.<ciphertext>
+const secret = openValue(keyring, stored, context);
+```
+
+- The AAD is `carnaby-vault-value-v1`, `purpose`, `owner` and `name` (empty when absent), joined with `\n`
+  (`sealedValueAad`). A value copied to another user, tenant, purpose or setting no longer opens.
+- Use **one `purpose` per kind of value**, that is per column (`app-totp-v1`, `app-signing-seed-v1`), and never
+  change it. If one purpose served both users and tenants with numeric ids, user 5 and tenant 5 would share an AAD.
+  `owner` is the user or tenant id. Use `name` when one owner has several values of the same purpose (one per
+  setting). `purpose` and `name` appear in `ref` and in error messages, so put nothing private in them.
+- An empty `purpose` or `owner`, a field that is not a string, has a control character or a lone surrogate, is refused
+  with a `TypeError`, and so is an empty value: an empty result of `openValue` could read as "no value". No
+  `TypeError` quotes the field or the value.
+- The vault does not normalise the context: store and pass the owner in one spelling (a UUID in lower case, for
+  example). `AB-CD` and `ab-cd` are different owners.
+- `openValue` never returns a stand-in. Anything that does not open throws `SecretUnreadableError`, so a TOTP check
+  that cannot read the secret fails closed instead of looking like "no second factor". The error has a `reason` and,
+  when it is known, the `keyId` (not secret). Its message says what to do and never quotes the value, the stored
+  string or the owner:
+
+| `reason`       | Meaning                                                     | What to do                                                                   |
+| -------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `malformed`    | The stored text is not a sealed value (nothing is trimmed). | A plaintext value not migrated yet, or a damaged column.                     |
+| `unknown_key`  | The value names a key the keyring does not know.            | A key was removed too early: add it to the previous keys (`_PREVIOUS`).      |
+| `not_openable` | The key is known, but the value does not open.              | Another context (owner, purpose, name), or changed data: treat as tampering. |
+
+The reasons are listed in `SEALED_VALUE_UNREADABLE_REASONS`. The errors of the resolver have no `reason` and keep
+their message.
+
+- An opened value does not join the process redaction set (`sanitize`): it is never sent anywhere, so it cannot be
+  echoed back. Keep it out of your logs yourself.
+- `isSealedValue(text)` is a type guard that is true only for the exact shape `sealValue` writes: canonical base64url,
+  so every sealed value has one spelling. A plaintext value, a vault row (`v2.…`), a `Buffer` or anything else is
+  false.
+- **Migrating plaintext values:** in one transaction, lock the rows, skip `NULL` and empty columns (they hold no
+  value), seal every other value for which `isSealedValue` is false, and write it back. After the migration, accept
+  only sealed values.
+- **Rotation:** `resealValue(keyring, stored, context)` returns the value sealed under the current key, or the same
+  string when it already is (after checking that it opens). It fails like `openValue`, so catch the error per row: one
+  damaged value must not abort the others.
+
+```ts
+import { isSecretError, type Keyring, resealValue } from '@carnaby/vault';
+
+interface Tx {
+  query(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>;
+}
+declare function transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
+declare const keyring: Keyring;
+
+export async function resealTotpSecrets() {
+  return transaction(async (tx) => {
+    const unreadable: { id: string; reason: string | undefined; keyId: string | undefined }[] = [];
+    const rows = await tx.query(
+      "SELECT id, totp_secret FROM users WHERE totp_secret LIKE 'sv1.%' AND totp_secret NOT LIKE $1 FOR UPDATE",
+      [`sv1.${keyring.currentKeyId}.%`],
+    );
+    for (const row of rows) {
+      const id = String(row.id);
+      try {
+        const sealed = resealValue(keyring, String(row.totp_secret), { purpose: 'app-totp-v1', owner: id });
+        await tx.query('UPDATE users SET totp_secret = $1 WHERE id = $2', [sealed, id]);
+      } catch (error) {
+        // By code, not instanceof: a bundler may duplicate the classes.
+        if (!isSecretError(error) || error.code !== 'SECRET_UNREADABLE') throw error;
+        unreadable.push({ id, reason: error.reason, keyId: error.keyId });
+      }
+    }
+    return unreadable; // decide what to do: these values keep their old ciphertext
+  });
+}
+```
+
+Before you remove an old key, check that no value still names it:
+`SELECT count(*) FROM users WHERE totp_secret LIKE 'sv1.<old key id>.%'`.
+
+- **One key for rows and values.** The same `Keyring` (one variable and its `_PREVIOUS`) may seal vault rows and
+  single values. Their AADs can never be equal (a row AAD has more fields), and the formats differ (`v2.` and `sv1.`);
+  still, never use `carnaby-vault-value-v1` as the `label` of your rows. A rotation then reseals both: `rekeyRows` and
+  `resealValue`.
+
+**Fail fast at startup.** Without a key, `keyringFromEnv` returns `null`. Start without it while sealed values exist,
+and every user with a second factor is locked out at their next login. In production, refuse to start without the
+key, also before the first value is sealed; never fall back to storing a plaintext value when the keyring is `null`.
+Log a key that a stored value names but the keyring does not know, and read the key ids only from values that are
+sealed (`LIKE 'sv1.%'` in SQL, or `isSealedValue`), so a plaintext value never reaches the log:
+
+```ts
+import { keyringFromEnv } from '@carnaby/vault';
+
+const keyring = keyringFromEnv({
+  current: process.env.APP_SECRETS_KEY,
+  previous: process.env.APP_SECRETS_KEY_PREVIOUS,
+  envName: 'APP_SECRETS_KEY',
+  keyIdLabel: 'app-secrets-key-id',
+});
+// Your query: SELECT DISTINCT split_part(totp_secret, '.', 2) FROM users WHERE totp_secret LIKE 'sv1.%'
+const keyIds = await sealedValueKeyIds();
+if (!keyring && (process.env.NODE_ENV === 'production' || keyIds.length > 0)) {
+  throw new Error('APP_SECRETS_KEY is not set.');
+}
+for (const keyId of keyIds) {
+  if (keyring && !keyring.knows(keyId)) console.error(`Sealed values name the unknown key ${keyId}.`);
+}
+```
+
+## Showing a hint
+
+A settings screen may show the end of an API key, so the owner recognises which key is set, without the vault ever
+handing the value back. `secretHint(value, target)` returns the last 4 characters of an HTTP secret, or `null`:
+
+- only for `kind: 'http'`, only for a value that `secretValueIssue` accepts, and only when the value has at least 20
+  characters (`SECRET_HINT_MIN_VALUE`), so at least 16 stay hidden;
+- never for an SMTP password: people choose those, and part of one helps to guess it, here or where it is reused;
+- never for a sealed single value (they are not shown).
+
+The rule counts characters, not secrecy: offer a hint only for keys a service issues (random API keys), not for a
+value a person composed (`user:password`) or one with a long public prefix.
+
+Compute the hint when the value is written, from the value the user just entered, and store it next to the row
+(`hint` in the sample tables). Write it on every write of the value, also when it is `null`, so a replaced value
+never keeps the old hint. **Never decrypt a stored value to show a hint.** The hint is stored in plain text, so
+whoever reads a database dump sees it too. `formatSecretHint(hint)` gives the text to show (`…a3f9`); it refuses
+anything but 4 printable ASCII characters. The hint is not part of the AAD, so whoever can write to the table can
+change it: it helps people recognise a key, it does not prove which key is stored.
 
 ## In the browser
 
-`@carnaby/vault/binding` has no imports and no Node APIs, so a form can run the same checks as the server: parse the
-address, validate the header or query parameter name, validate the value, and show `describeSecretBinding` before the
-user saves. The server must still check again; the browser copy is for fast feedback.
+`@carnaby/vault/binding` has no Node APIs and imports nothing outside itself, so a form can run the same checks as
+the server: parse the address, validate the header or query parameter name, validate the value, and show
+`describeSecretBinding` (and `formatSecretHint` of `secretHint`) before the user saves. The server must still check
+again; the browser copy is for fast feedback.
 
 ```ts
 import {

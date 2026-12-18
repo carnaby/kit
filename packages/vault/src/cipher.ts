@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 
-const SEALED_VERSION = 'v2';
+/** Version prefix of a sealed vault row; a sealed single value (`value.ts`) reuses its body. */
+export const SEALED_VERSION = 'v2';
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
