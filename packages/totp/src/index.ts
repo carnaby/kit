@@ -1,3 +1,4 @@
+export { memoryReplayStore, type ReplayStore, TOTP_REPLAY_TTL_SECONDS, verifyTotpOnce } from './replay.ts';
 export {
   generateTotpSecret,
   TOTP_DIGITS,
