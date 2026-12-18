@@ -1,3 +1,4 @@
+export { generateRecoveryCodes, matchRecoveryCode, RECOVERY_CODE_COUNT } from './recovery.ts';
 export { memoryReplayStore, type ReplayStore, TOTP_REPLAY_TTL_SECONDS, verifyTotpOnce } from './replay.ts';
 export {
   generateTotpSecret,
