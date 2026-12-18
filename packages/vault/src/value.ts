@@ -1,9 +1,12 @@
-import type { Keyring } from './cipher.ts';
+import { type Keyring, SEALED_VERSION } from './cipher.ts';
 import { type SealedValueUnreadableReason, SecretUnreadableError } from './errors.ts';
 
 /** Where a sealed value belongs: copying it to another purpose, owner or name makes it unreadable. */
 export interface SealedValueContext {
-  /** Domain label of the application's values, e.g. `app-totp-v1`; keep it stable, every sealed value depends on it. */
+  /**
+   * One label per kind of value (per column), e.g. `app-totp-v1`; keep it stable, every sealed value depends on it.
+   * `purpose` and `name` appear in `ref` and in error messages: put nothing private in them.
+   */
   purpose: string;
   /** The user or tenant the value belongs to, in one spelling: the vault does not normalise it. */
   owner: string;
@@ -13,9 +16,17 @@ export interface SealedValueContext {
 
 const AAD_LABEL = 'carnaby-vault-value-v1';
 const PREFIX = 'sv1';
-const ROW_PREFIX = 'v2';
-/** sv1.<key id: 16 hex>.<IV: 12 bytes>.<tag: 16 bytes>.<ciphertext>, all base64url without padding. */
-const SHAPE = /^sv1\.([0-9a-f]{16})\.([A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]*)$/;
+const B64 = '[A-Za-z0-9_-]';
+/** The last character of base64url whose 4 (`[AQgw]`) or 2 low bits are padding, which must be zero. */
+const END_4 = '[AQgw]';
+const END_2 = '[AEIMQUYcgkosw048]';
+/**
+ * sv1.<key id: 16 hex>.<IV: 12 bytes>.<tag: 16 bytes>.<ciphertext: 1 byte or more>, all canonical base64url without
+ * padding, so every sealed value has exactly one spelling.
+ */
+const SHAPE = new RegExp(
+  `^sv1\\.([0-9a-f]{16})\\.(${B64}{16}\\.${B64}{21}${END_4}\\.(?=.)(?:${B64}{4})*(?:${B64}${END_4}|${B64}{2}${END_2})?)$`,
+);
 
 function checkField(name: string, value: unknown, required: boolean): void {
   if (typeof value !== 'string') {
@@ -52,25 +63,28 @@ function refOf({ purpose, name }: SealedValueContext): string {
 }
 
 /** True only for the exact shape `sealValue` writes; a plaintext value or a vault row (`v2.`) is false. */
-export function isSealedValue(text: unknown): boolean {
+export function isSealedValue(text: unknown): text is string {
   return typeof text === 'string' && SHAPE.test(text);
 }
 
-/** Seals `value` under the keyring's current key for `context`, as one string for one text column. */
+/**
+ * Seals `value` under the keyring's current key for `context`, as one string for one text column. An empty value is
+ * refused: an empty result of `openValue` would read as "no value".
+ */
 export function sealValue(keyring: Keyring, value: string, context: SealedValueContext): string {
   const aad = sealedValueAad(context);
-  if (typeof value !== 'string' || !value.isWellFormed()) {
-    throw new TypeError('sealValue: the value must be a well-formed string');
+  if (typeof value !== 'string' || value.length === 0 || !value.isWellFormed()) {
+    throw new TypeError('sealValue: the value must be a non-empty, well-formed string');
   }
   const { keyId, sealed } = keyring.seal(value, aad);
-  return `${PREFIX}.${keyId}.${sealed.slice(ROW_PREFIX.length + 1)}`;
+  return `${PREFIX}.${keyId}.${sealed.slice(SEALED_VERSION.length + 1)}`;
 }
 
 function open(
   keyring: Keyring,
   sealed: string,
   context: SealedValueContext,
-): { keyId: string; value: string; aad: string } {
+): { keyId: string; value: string } {
   const aad = sealedValueAad(context);
   const fail = (reason: SealedValueUnreadableReason, keyId?: string): never => {
     throw new SecretUnreadableError(refOf(context), keyId === undefined ? { reason } : { reason, keyId });
@@ -83,11 +97,11 @@ function open(
   if (!keyring.knows(keyId)) {
     return fail('unknown_key', keyId);
   }
-  const value = keyring.open(keyId, `${ROW_PREFIX}.${body}`, aad);
+  const value = keyring.open(keyId, `${SEALED_VERSION}.${body}`, aad);
   if (value === null) {
     return fail('not_openable', keyId);
   }
-  return { keyId, value, aad };
+  return { keyId, value };
 }
 
 /**

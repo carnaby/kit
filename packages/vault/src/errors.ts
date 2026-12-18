@@ -14,6 +14,21 @@ export class SecretNotFoundError extends Error {
 export const SEALED_VALUE_UNREADABLE_REASONS = ['malformed', 'unknown_key', 'not_openable'] as const;
 export type SealedValueUnreadableReason = (typeof SEALED_VALUE_UNREADABLE_REASONS)[number];
 
+function rowMessage(ref: string): string {
+  return `Secret \`${ref}\` cannot be decrypted with the configured keys; replace its value.`;
+}
+
+/** What an operator should do about a sealed value; never the value, the stored text or the owner. */
+function sealedValueMessage(ref: string, reason: SealedValueUnreadableReason, keyId = ''): string {
+  if (reason === 'malformed') {
+    return `Sealed value \`${ref}\` is not in the sealed format: a plaintext value not migrated yet, or a damaged column.`;
+  }
+  if (reason === 'unknown_key') {
+    return `Sealed value \`${ref}\` names the key ${keyId}, which is not configured: add it to the previous keys.`;
+  }
+  return `Sealed value \`${ref}\` does not open under the key ${keyId}: another context, or the stored data changed.`;
+}
+
 /**
  * The secret's key is not configured (any more), or its row no longer matches its ciphertext. `reason` and `keyId`
  * are set only for a sealed value (`openValue`, `resealValue`); the key id is not secret.
@@ -25,7 +40,7 @@ export class SecretUnreadableError extends Error {
   declare readonly keyId?: string;
 
   constructor(ref: string, details?: { reason: SealedValueUnreadableReason; keyId?: string }) {
-    super(`Secret \`${ref}\` cannot be decrypted with the configured keys; replace its value.`);
+    super(details ? sealedValueMessage(ref, details.reason, details.keyId) : rowMessage(ref));
     this.name = 'SecretUnreadableError';
     this.ref = ref;
     if (details) {

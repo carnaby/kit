@@ -26,10 +26,27 @@ export function secretHint(
   return characters.slice(-SECRET_HINT_LENGTH).join('');
 }
 
-/** A hint as shown to people: `…a3f9`. Anything but 4 well-formed characters is refused with a `TypeError`. */
+function isPrintableAsciiHint(hint: unknown): hint is string {
+  if (typeof hint !== 'string' || hint.length !== SECRET_HINT_LENGTH) {
+    return false;
+  }
+  for (let i = 0; i < hint.length; i += 1) {
+    const code = hint.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * A hint as shown to people: `…a3f9`. Only what `secretHint` produces is accepted, 4 printable ASCII characters;
+ * anything else (a control character, a direction override, a hint edited in the database) is refused with a
+ * `TypeError`. Still escape it like any text you put in a page.
+ */
 export function formatSecretHint(hint: string): string {
-  if (typeof hint !== 'string' || !hint.isWellFormed() || Array.from(hint).length !== SECRET_HINT_LENGTH) {
-    throw new TypeError('formatSecretHint: a hint is exactly 4 characters');
+  if (!isPrintableAsciiHint(hint)) {
+    throw new TypeError('formatSecretHint: a hint is exactly 4 printable ASCII characters');
   }
   return `…${hint}`;
 }

@@ -48,12 +48,28 @@ describe('secretHint', () => {
 describe('formatSecretHint', () => {
   it('puts an ellipsis before the hint', () => {
     expect(formatSecretHint('a3f9')).toBe('…a3f9');
-    expect(formatSecretHint('ab😀😀')).toBe('…ab😀😀');
+    expect(formatSecretHint('    ')).toBe('…    ');
   });
 
-  it('refuses a hint that is not four code points', () => {
+  it('refuses anything but four printable ASCII characters', () => {
     const lone = String.fromCharCode(0xd800);
-    for (const hint of ['', 'abc', 'abcde', `${lone}abc`, `ab${lone}`, 42 as unknown as string]) {
+    const rlo = String.fromCharCode(0x202e);
+    const nl = String.fromCharCode(10);
+    const tab = String.fromCharCode(9);
+    for (const hint of [
+      '',
+      'abc',
+      'abcde',
+      `${lone}abc`,
+      `ab${lone}`,
+      42 as unknown as string,
+      'ab😀😀',
+      'žluť',
+      nl.repeat(4),
+      `ab${tab}c`,
+      rlo.repeat(4),
+      `abc${String.fromCharCode(0x7f)}`,
+    ]) {
       expect(() => formatSecretHint(hint)).toThrow(NOT_FOUR);
     }
   });

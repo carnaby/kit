@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { inspect } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
+  getResolvedSecretValues,
+  type HttpSecretBinding,
   isSealedValue,
   Keyring,
   openValue,
@@ -9,8 +11,10 @@ import {
   SEALED_VALUE_UNREADABLE_REASONS,
   type SealedValueContext,
   SecretUnreadableError,
+  sanitize,
   sealedValueAad,
   sealValue,
+  secretRowAad,
 } from '../src/index.ts';
 import { KEY_ID_LABEL } from './helpers.ts';
 
@@ -66,7 +70,7 @@ describe('sealed values', () => {
   const k = keyring();
 
   it('round-trips a value', () => {
-    for (const value of ['', 'JBSWY3DPEHPK3PXP', 'a.b.c', '😀 ž', 'x'.repeat(4096), SECRET]) {
+    for (const value of ['JBSWY3DPEHPK3PXP', 'a.b.c', '😀 ž', 'x'.repeat(4096), SECRET]) {
       expect(openValue(k, sealValue(k, value, CTX), CTX)).toBe(value);
     }
   });
@@ -230,7 +234,6 @@ describe('sealed values', () => {
   it('isSealedValue matches only the exact shape', () => {
     const sealed = sealValue(k, 'v', CTX);
     expect(isSealedValue(sealed)).toBe(true);
-    expect(isSealedValue(sealValue(k, '', CTX))).toBe(true);
     for (const value of [
       'JBSWY3DPEHPK3PXP',
       'v2.a.b.c',
@@ -290,5 +293,150 @@ describe('sealed values', () => {
     expect(error.reason).toBeUndefined();
     expect(error.keyId).toBeUndefined();
     expect(Object.keys(error)).not.toContain('reason');
+  });
+});
+
+const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/** The same last character with its lowest bit flipped: base64url that decodes to the same bytes when the bit is padding. */
+function flipLastBit(part: string): string {
+  const last = part[part.length - 1] ?? 'A';
+  return part.slice(0, -1) + (B64URL[B64URL.indexOf(last) ^ 1] ?? 'A');
+}
+
+function withPart(sealed: string, index: number, change: (part: string) => string): string {
+  const parts = sealed.split('.');
+  parts[index] = change(parts[index] ?? '');
+  return parts.join('.');
+}
+
+describe('sealed values after review', () => {
+  const k = keyring();
+
+  it('refuses an empty value', () => {
+    expect(() => sealValue(k, '', CTX)).toThrow(VALUE_ERROR);
+  });
+
+  it('accepts only the canonical spelling of each part', () => {
+    const one = sealValue(k, 'a', CTX); // 1 byte: 2 characters, 4 padding bits
+    const two = sealValue(k, 'ab', CTX); // 2 bytes: 3 characters, 2 padding bits
+    const three = sealValue(k, 'abc', CTX); // 3 bytes: 4 characters, no padding
+    const altered = [
+      `${three}A`,
+      `${three}AA`.slice(0, -1),
+      withPart(one, 4, flipLastBit),
+      withPart(two, 4, flipLastBit),
+      withPart(three, 3, flipLastBit),
+      withPart(three, 2, (iv) => `${iv}A`),
+      withPart(three, 3, (tag) => `${tag}A`),
+    ];
+    for (const sealed of altered) {
+      expect(isSealedValue(sealed), sealed).toBe(false);
+      expect(reasonOf(() => openValue(k, sealed, CTX))).toEqual({ reason: 'malformed' });
+      expect(reasonOf(() => resealValue(k, sealed, CTX))).toEqual({ reason: 'malformed' });
+    }
+    for (const sealed of [one, two, three, sealValue(k, 'x'.repeat(31), CTX)]) {
+      expect(isSealedValue(sealed)).toBe(true);
+    }
+  });
+
+  it('is a type guard', () => {
+    const text: unknown = sealValue(k, 'v', CTX);
+    if (isSealedValue(text)) {
+      expectTypeOf(text).toEqualTypeOf<string>();
+    }
+  });
+
+  it('isSealedValue is false for a Buffer or a String object holding a sealed value', () => {
+    const sealed = sealValue(k, 'v', CTX);
+    expect(isSealedValue(Buffer.from(sealed))).toBe(false);
+    expect(isSealedValue(new String(sealed))).toBe(false);
+  });
+
+  it('refuses a context field that is not a string', () => {
+    expect(() => sealedValueAad({ ...CTX, owner: 42 as unknown as string })).toThrow(CONTEXT_ERROR);
+    expect(() => sealedValueAad({ ...CTX, name: 7 as unknown as string })).toThrow(CONTEXT_ERROR);
+  });
+
+  it('never quotes the context or the value in a TypeError', () => {
+    const owner = `owner-secret${NUL}`;
+    const value = `value-secret${LONE_LOW}`;
+    const errors: unknown[] = [];
+    for (const fn of [
+      () => sealedValueAad({ ...CTX, owner }),
+      () => sealValue(k, 'v', { ...CTX, name: `name-secret${DEL}` }),
+      () => sealValue(k, value, CTX),
+    ]) {
+      try {
+        fn();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    expect(errors).toHaveLength(3);
+    for (const error of errors) {
+      expect(String(error)).not.toMatch(/secret/);
+      expect(inspect(error)).not.toMatch(/-secret/);
+    }
+  });
+
+  it('explains each reason in the message, with the key id and without the old advice', () => {
+    const sealed = sealValue(k, SECRET, CTX);
+    const other = keyring();
+    const malformed = unreadable(() => openValue(k, 'JBSWY3DPEHPK3PXP', CTX));
+    const unknown = unreadable(() => openValue(other, sealed, CTX));
+    const notOpenable = unreadable(() => openValue(k, sealed, { ...CTX, owner: 'user-2' }));
+    expect(malformed.message).toBe(
+      'Sealed value `app-totp-v1` is not in the sealed format: a plaintext value not migrated yet, or a damaged column.',
+    );
+    expect(unknown.message).toBe(
+      `Sealed value \`app-totp-v1\` names the key ${k.currentKeyId}, which is not configured: add it to the previous keys.`,
+    );
+    expect(notOpenable.message).toBe(
+      `Sealed value \`app-totp-v1\` does not open under the key ${k.currentKeyId}: another context, or the stored data changed.`,
+    );
+    expect(new SecretUnreadableError('ref').message).toBe(
+      'Secret `ref` cannot be decrypted with the configured keys; replace its value.',
+    );
+  });
+
+  it('never opens a vault row as a sealed value, nor a sealed value as a row, under one keyring', () => {
+    const binding: HttpSecretBinding = {
+      kind: 'http',
+      origin: 'https://api.example',
+      pathPrefix: '/',
+      placement: 'bearer',
+      paramName: null,
+    };
+    // The closest a row AAD can come: the value label as the row label, purpose as the id, owner as the ref.
+    const rowAad = secretRowAad({
+      label: 'carnaby-vault-value-v1',
+      id: CTX.purpose,
+      ref: CTX.owner,
+      binding,
+    });
+    const row = k.seal(SECRET, rowAad);
+    const asValue = `sv1.${row.keyId}.${row.sealed.slice('v2.'.length)}`;
+    expect(isSealedValue(asValue)).toBe(true);
+    expect(reasonOf(() => openValue(k, asValue, CTX))).toEqual({
+      reason: 'not_openable',
+      keyId: k.currentKeyId,
+    });
+
+    const value = sealValue(k, SECRET, CTX);
+    const asRow = `v2.${value.split('.').slice(2).join('.')}`;
+    expect(k.open(k.currentKeyId, asRow, rowAad)).toBeNull();
+    expect(k.openAny(asRow, rowAad)).toBeNull();
+  });
+
+  it('keeps opened values out of the process redaction set', () => {
+    const value = `local-only-${randomBytes(8).toString('hex')}`;
+    const old = randomBytes(32);
+    const sealed = sealValue(keyring(old), value, CTX);
+    const ring = keyring(randomBytes(32), [old]);
+    expect(openValue(ring, sealed, CTX)).toBe(value);
+    expect(openValue(ring, resealValue(ring, sealed, CTX), CTX)).toBe(value);
+    expect(getResolvedSecretValues()).not.toContain(value);
+    expect(sanitize(`log ${value}`)).toBe(`log ${value}`);
   });
 });

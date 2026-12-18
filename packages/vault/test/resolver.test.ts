@@ -183,6 +183,40 @@ describe('SecretResolver', () => {
     ).rejects.toBeInstanceOf(SecretBindingError);
   });
 
+  it('keeps the 0.1.2 shape of its unreadable errors: no reason, no key id', async () => {
+    const otherKey = new SecretResolver({ store, keyring: newKeyring(), aadFor });
+    const damaged = new SecretResolver({
+      store: memoryStore([{ ...row, sealed: `${row.sealed.slice(0, -2)}AA` }]),
+      keyring,
+      aadFor,
+    });
+    const badBinding = new SecretResolver({
+      store: memoryStore([{ ...row, binding: null as unknown as SecretRow['binding'] }]),
+      keyring,
+      aadFor,
+    });
+    const target = 'https://status.example/x';
+    const calls = [
+      () => otherKey.resolveForHttp('monitor-token', target, USE, {}),
+      () => otherKey.checkHttpUse('monitor-token', target, USE, {}),
+      () => damaged.resolveForHttp('monitor-token', target, USE, {}),
+      () => badBinding.resolveForHttp('monitor-token', target, USE, {}),
+      () => badBinding.checkHttpUse('monitor-token', target, USE, {}),
+    ];
+    for (const call of calls) {
+      const error = await call().then(
+        () => {
+          throw new Error('expected a rejection');
+        },
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(SecretUnreadableError);
+      expect(Object.keys(error as object).sort()).toEqual(['code', 'name', 'ref']);
+      expect((error as SecretUnreadableError).reason).toBeUndefined();
+      expect((error as SecretUnreadableError).keyId).toBeUndefined();
+    }
+  });
+
   it('reports missing, unreadable and disabled vault clearly', async () => {
     await expect(resolver.resolveForHttp('missing-token', 'https://f.example/', USE, {})).rejects.toThrow(
       'Secret `missing-token` does not exist.',
