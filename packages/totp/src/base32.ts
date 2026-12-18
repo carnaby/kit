@@ -34,8 +34,9 @@ export function encodeCrockford(bytes: Uint8Array): string {
 }
 
 /**
- * The bytes of a TOTP secret in RFC 4648 base32: any case, optional `=` padding at the end. Any other character, a
- * length no base32 text can have, or fewer than 16 bytes is a `TypeError` that never quotes the secret.
+ * The bytes of a TOTP secret in RFC 4648 base32: ASCII letters in any case and the digits 2-7, then at most 6 `=`
+ * that fill the last block of 8 characters. Any other character, other padding, a length no base32 text can have, or
+ * fewer than 16 bytes is a `TypeError` that never quotes the secret.
  */
 export function decodeTotpSecret(secret: string): Buffer {
   if (typeof secret !== 'string') {

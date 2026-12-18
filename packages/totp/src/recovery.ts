@@ -76,8 +76,8 @@ export function generateRecoveryCodes(count: number = RECOVERY_CODE_COUNT): {
 
 /**
  * The index of the stored hash a typed recovery code matches, or null. The input may be in any case, in full-width
- * forms, with whitespace, invisible characters and dashes anywhere, and `O`, `I`, `L` for `0`, `1`, `1`. Every valid stored hash is
- * compared in constant time, also after a match; damaged entries never match. Consuming the code (removing its hash
+ * forms, with whitespace, invisible characters and dashes anywhere, and `O`, `I`, `L` for `0`, `1`, `1`. Every
+ * valid stored hash is compared in constant time, also after a match; damaged entries never match. Consuming the code (removing its hash
  * atomically) is up to the application.
  */
 export function matchRecoveryCode(input: string, hashes: readonly string[]): number | null {

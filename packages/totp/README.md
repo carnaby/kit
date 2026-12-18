@@ -6,7 +6,8 @@ it into them.
 
 - Codes are SHA1, 6 digits, 30 seconds, and one step either side of the current one is accepted (the parameters of
   Google Authenticator, 1Password, Aegis and the like).
-- `verifyTotpOnce` accepts each code at most once, through a small store you provide (Redis, a database, or memory).
+- `verifyTotpOnce` accepts each time step at most once, so a code cannot be replayed, through a small store you
+  provide (Redis, a database, or memory).
 - Recovery codes have 80 random bits; only their hashes are stored, and they are matched in constant time.
 
 Node 24 or newer, ESM only.
@@ -61,9 +62,9 @@ if (!ok) throw new Error('Invalid code');
   once in each step, which gives an observer no better odds than a guess.) A wrong code never reaches the store.
 - **`owner` is the account's stable id**, its primary key, in one spelling: never a login name or e-mail as the user
   typed it. `User@example.com` and `user@example.com` would be two owners, and each would accept the same code once.
-- A secret that is not base32 (ASCII letters in any case, then at most 6 `=` that fill the last block of 8), or has
+- A secret that is not base32 (ASCII letters in any case and the digits 2–7, then at most 6 `=` that fill the last block of 8), or has
   fewer than 16 bytes, an empty owner or one with a control character, a missing replay store, or a time outside the
-  range of a `Date`, is a `TypeError`, whatever the code. No error quotes a secret or a code.
+  range from 0 to the largest `Date` (8.64e15 ms), is a `TypeError`, whatever the code. No error quotes a secret or a code.
 
 ### The replay store
 
@@ -77,8 +78,10 @@ interface ReplayStore {
 that set it. Anything but `true` counts as "already used". The key is `totp-used:<hash of the secret>:<step>:<owner>`
 and the TTL is 120 seconds (`TOTP_REPLAY_TTL_SECONDS`): a new secret starts with no used steps.
 
-`claim` answering `false` means a **correct** code was used again, a strong sign that someone watched the sign-in.
-`verifyTotpOnce` answers `null` as for a wrong code; your adapter can log it or alert.
+`claim` answering `false` means a **correct** code was used again. Usually that is the user: a form sent twice, a
+retry after a timeout, two tabs. It can also be someone who watched the sign-in. `verifyTotpOnce` answers `null` as for
+a wrong code; your adapter can log it, and alert on a pattern (repeats for one account, from another address) rather
+than on a single event.
 
 With Redis (ioredis):
 

@@ -149,6 +149,13 @@ describe('checks before the code', () => {
 });
 
 describe('recovery codes after review', () => {
+  it('draws a new random salt for every hash', () => {
+    const salts = [...generateRecoveryCodes(20).hashes, ...generateRecoveryCodes(20).hashes].map(
+      (stored) => stored.split('.')[1],
+    );
+    expect(new Set(salts).size).toBe(40);
+  });
+
   it('salts every hash, so the same code is stored differently each time', () => {
     const one = generateRecoveryCodes(1);
     const code = one.codes[0] ?? '';
