@@ -8,8 +8,12 @@ const COUNT_ERROR = expect.objectContaining({
   message: expect.stringMatching(/^Recovery codes: /),
 });
 
-function hashOf(normalised: string): string {
-  return `rc1.${createHash('sha256').update(normalised).digest('hex')}`;
+const FIXED_SALT = '00112233445566778899aabbccddeeff';
+
+/** The stored form: rc1.<16-byte salt in hex>.<sha256(salt bytes, then the normalised code) in hex>. */
+function hashOf(normalised: string, salt: string = FIXED_SALT): string {
+  const digest = createHash('sha256').update(Buffer.from(salt, 'hex')).update(normalised).digest('hex');
+  return `rc1.${salt}.${digest}`;
 }
 
 describe('generateRecoveryCodes', () => {
@@ -21,7 +25,9 @@ describe('generateRecoveryCodes', () => {
     expect(new Set(codes).size).toBe(10);
     codes.forEach((code, index) => {
       expect(code).toMatch(SHAPE);
-      expect(hashes[index]).toBe(hashOf(code.replaceAll('-', '')));
+      const salt = (hashes[index] ?? '').split('.')[1] ?? '';
+      expect(hashes[index]).toMatch(/^rc1\.[0-9a-f]{32}\.[0-9a-f]{64}$/);
+      expect(hashes[index]).toBe(hashOf(code.replaceAll('-', ''), salt));
     });
   });
 

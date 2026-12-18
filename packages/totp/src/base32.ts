@@ -2,6 +2,8 @@ const RFC4648 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /** A secret shorter than this is refused: RFC 4226 requires at least 128 bits. */
 const MIN_SECRET_BYTES = 16;
+/** Base32 letters in either case, then at most 6 padding characters. */
+const SECRET_SHAPE = /^[A-Za-z2-7]+={0,6}$/;
 
 function encode(bytes: Uint8Array, alphabet: string): string {
   let out = '';
@@ -39,7 +41,15 @@ export function decodeTotpSecret(secret: string): Buffer {
   if (typeof secret !== 'string') {
     throw new TypeError('TOTP secret: must be a base32 string');
   }
-  const text = secret.toUpperCase().replace(/=+$/, '');
+  // ASCII only, before upper-casing: Unicode case rules would turn some letters into base32 (for example a ligature).
+  if (!SECRET_SHAPE.test(secret)) {
+    throw new TypeError('TOTP secret: contains a character outside base32 (A-Z, 2-7) or misplaced padding');
+  }
+  const padding = secret.indexOf('=');
+  if (padding >= 0 && secret.length % 8 !== 0) {
+    throw new TypeError('TOTP secret: padding must fill the last block of 8 characters');
+  }
+  const text = (padding >= 0 ? secret.slice(0, padding) : secret).toUpperCase();
   if (text.length % 8 === 1 || text.length % 8 === 3 || text.length % 8 === 6) {
     throw new TypeError('TOTP secret: not a valid base32 length');
   }

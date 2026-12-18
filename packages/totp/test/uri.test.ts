@@ -17,9 +17,9 @@ describe('totpUri', () => {
   });
 
   it('encodes non-ASCII characters the same way in the label and the issuer parameter', () => {
-    const uri = totpUri({ secret: SECRET, issuer: 'Príklad', account: 'žofia@example.com' });
-    expect(uri.startsWith('otpauth://totp/Pr%C3%ADklad:%C5%BEofia%40example.com?')).toBe(true);
-    expect(uri).toContain('&issuer=Pr%C3%ADklad&');
+    const uri = totpUri({ secret: SECRET, issuer: 'Café', account: 'zoë smith@example.com' });
+    expect(uri.startsWith('otpauth://totp/Caf%C3%A9:zo%C3%AB%20smith%40example.com?')).toBe(true);
+    expect(uri).toContain('&issuer=Caf%C3%A9&');
   });
 
   it('refuses a colon in the issuer, empty fields, control characters, lone surrogates and a bad secret', () => {

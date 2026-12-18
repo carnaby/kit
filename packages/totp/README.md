@@ -33,7 +33,8 @@ const secret = generateTotpSecret(); // 32 base32 characters, 160 bits
 const stored = sealValue(keyring, secret, { purpose: 'app-totp-v1', owner: user.id });
 // UPDATE users SET totp_secret = $1 WHERE id = $2 AND totp_enabled = false
 const uri = totpUri({ secret, issuer: 'Example App', account: user.email });
-// Render `uri` as a QR code with a library of your choice; the issuer must not contain ':'.
+// Render `uri` as a QR code in your own process or in the browser. It contains the secret: never send it to a QR
+// web service and never log it. The issuer must not contain ':'.
 ```
 
 ## Signing in
@@ -54,11 +55,15 @@ if (!ok) throw new Error('Invalid code');
 
 - `verifyTotp({ secret, code, now? })` returns `{ step }` for a code of the previous, the current or the next 30-second
   step, or `null`. Anything but exactly 6 ASCII digits is `null`. All three candidates are compared in constant time.
-- `verifyTotpOnce({ secret, code, owner, replay, now? })` does the same and then claims the step in `replay`, so the
-  same code cannot be used twice, for example by someone watching over the user's shoulder. A wrong code never reaches
-  the store.
-- A secret that is not base32 (any case, optional `=` padding), or has fewer than 16 bytes, an empty owner, or one with
-  a control character, is a `TypeError`. No error quotes a secret or a code.
+- `verifyTotpOnce({ secret, code, owner, replay, now? })` does the same and then claims the step in `replay`, so each
+  time step is accepted at most once and a code seen by someone watching over the user's shoulder cannot be used
+  again. (Two neighbouring steps can share the same six digits, about once in a million; then that code is valid
+  once in each step, which gives an observer no better odds than a guess.) A wrong code never reaches the store.
+- **`owner` is the account's stable id**, its primary key, in one spelling: never a login name or e-mail as the user
+  typed it. `User@example.com` and `user@example.com` would be two owners, and each would accept the same code once.
+- A secret that is not base32 (ASCII letters in any case, then at most 6 `=` that fill the last block of 8), or has
+  fewer than 16 bytes, an empty owner or one with a control character, a missing replay store, or a time outside the
+  range of a `Date`, is a `TypeError`, whatever the code. No error quotes a secret or a code.
 
 ### The replay store
 
@@ -71,6 +76,9 @@ interface ReplayStore {
 `claim` must set the key only when it is absent, with an expiry, atomically, and resolve `true` only for the caller
 that set it. Anything but `true` counts as "already used". The key is `totp-used:<hash of the secret>:<step>:<owner>`
 and the TTL is 120 seconds (`TOTP_REPLAY_TTL_SECONDS`): a new secret starts with no used steps.
+
+`claim` answering `false` means a **correct** code was used again, a strong sign that someone watched the sign-in.
+`verifyTotpOnce` answers `null` as for a wrong code; your adapter can log it or alert.
 
 With Redis (ioredis):
 
@@ -139,13 +147,15 @@ if (used.length === 0) throw new Error('Invalid code'); // used meanwhile by ano
 // Tell the user how many codes are left (hashes.length - 1) and offer new ones.
 ```
 
-- `matchRecoveryCode(input, hashes)` accepts any case, spaces, tabs and other whitespace, dashes (also the Unicode
-  dashes a PDF or a password manager may produce), and `O`, `I`, `L` for `0`, `1`, `1`. It compares every valid
-  stored hash in constant time and returns the index of the match, or `null`. Damaged entries never match.
+- `matchRecoveryCode(input, hashes)` accepts any case, full-width forms, whitespace, invisible characters (zero-width
+  space, soft hyphen) and dashes anywhere (also the Unicode dashes a PDF or a password manager may produce), and `O`,
+  `I`, `L` for `0`, `1`, `1`. Input over 256 characters is refused. It compares every valid stored hash in constant
+  time and returns the index of the match, or `null`. Damaged entries never match.
 - Never send a hash back to the user. Generating new codes replaces all old ones.
 - `generateRecoveryCodes(count)` takes 1 to 20 (default `RECOVERY_CODE_COUNT`, 10).
-- A fast hash (SHA-256, prefix `rc1.`) is enough here: unlike a password, 80 random bits cannot be guessed from a
-  database dump.
+- A stored hash is `rc1.<random 16-byte salt>.<SHA-256 of salt and code>`. A fast hash is enough here: unlike a
+  password, 80 random bits cannot be guessed, and the salt keeps a dump of many users' hashes from being searched all
+  at once.
 
 ## Tests
 

@@ -9,13 +9,15 @@ export const TOTP_DIGITS = 6;
 export const TOTP_WINDOW = 1;
 
 const SECRET_BYTES = 20;
+/** The largest time a `Date` can hold, in ms; beyond it a step no longer counts exactly. */
+const MAX_TIME_MS = 8.64e15;
 const CODE = /^[0-9]{6}$/;
 
 /** The time step of `now` (a `Date` or milliseconds since the epoch; the current time by default). */
-export function stepOf(now: Date | number = Date.now()): number {
+export function stepOf(now: Date | number | undefined = Date.now()): number {
   const ms = now instanceof Date ? now.getTime() : now;
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
-    throw new TypeError('TOTP time: must be a valid date or a non-negative number of milliseconds');
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0 || ms > MAX_TIME_MS) {
+    throw new TypeError('TOTP time: must be a valid date or a number of milliseconds from 0 to 8.64e15');
   }
   return Math.floor(ms / 1000 / TOTP_PERIOD_SECONDS);
 }
@@ -36,7 +38,7 @@ export function generateTotpSecret(): string {
 }
 
 /** The code of `secret` at `now`. For tests and smoke scripts; anyone with the secret can compute it. */
-export function totpCode({ secret, now }: { secret: string; now?: Date | number }): string {
+export function totpCode({ secret, now }: { secret: string; now?: Date | number | undefined }): string {
   return codeAt(decodeTotpSecret(secret), stepOf(now));
 }
 
@@ -52,7 +54,7 @@ export function verifyTotp({
 }: {
   secret: string;
   code: string;
-  now?: Date | number;
+  now?: Date | number | undefined;
 }): { step: number } | null {
   const key = decodeTotpSecret(secret);
   const current = stepOf(now);
