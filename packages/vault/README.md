@@ -561,7 +561,7 @@ their message.
   damaged value must not abort the others.
 
 ```ts
-import { type Keyring, resealValue, SecretUnreadableError } from '@carnaby/vault';
+import { isSecretError, type Keyring, resealValue } from '@carnaby/vault';
 
 interface Tx {
   query(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>;
@@ -571,7 +571,7 @@ declare const keyring: Keyring;
 
 export async function resealTotpSecrets() {
   return transaction(async (tx) => {
-    const unreadable: { id: string; reason?: string; keyId?: string }[] = [];
+    const unreadable: { id: string; reason: string | undefined; keyId: string | undefined }[] = [];
     const rows = await tx.query(
       "SELECT id, totp_secret FROM users WHERE totp_secret LIKE 'sv1.%' AND totp_secret NOT LIKE $1 FOR UPDATE",
       [`sv1.${keyring.currentKeyId}.%`],
@@ -582,7 +582,8 @@ export async function resealTotpSecrets() {
         const sealed = resealValue(keyring, String(row.totp_secret), { purpose: 'app-totp-v1', owner: id });
         await tx.query('UPDATE users SET totp_secret = $1 WHERE id = $2', [sealed, id]);
       } catch (error) {
-        if (!(error instanceof SecretUnreadableError)) throw error;
+        // By code, not instanceof: a bundler may duplicate the classes.
+        if (!isSecretError(error) || error.code !== 'SECRET_UNREADABLE') throw error;
         unreadable.push({ id, reason: error.reason, keyId: error.keyId });
       }
     }

@@ -214,6 +214,9 @@ describe('SecretResolver', () => {
       expect(Object.keys(error as object).sort()).toEqual(['code', 'name', 'ref']);
       expect((error as SecretUnreadableError).reason).toBeUndefined();
       expect((error as SecretUnreadableError).keyId).toBeUndefined();
+      expect((error as SecretUnreadableError).message).toBe(
+        'Secret `monitor-token` cannot be decrypted with the configured keys; replace its value.',
+      );
     }
   });
 

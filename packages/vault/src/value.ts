@@ -16,17 +16,39 @@ export interface SealedValueContext {
 
 const AAD_LABEL = 'carnaby-vault-value-v1';
 const PREFIX = 'sv1';
-const B64 = '[A-Za-z0-9_-]';
-/** The last character of base64url whose 4 (`[AQgw]`) or 2 low bits are padding, which must be zero. */
-const END_4 = '[AQgw]';
-const END_2 = '[AEIMQUYcgkosw048]';
 /**
- * sv1.<key id: 16 hex>.<IV: 12 bytes>.<tag: 16 bytes>.<ciphertext: 1 byte or more>, all canonical base64url without
- * padding, so every sealed value has exactly one spelling.
+ * sv1.<key id: 16 hex>.<IV: 12 bytes>.<tag: 16 bytes>.<ciphertext: 1 byte or more>, all base64url without padding.
+ * The tag's last character carries 4 padding bits, which must be zero (`[AQgw]`); the ciphertext's end is checked by
+ * `canonicalEnd`. No repeated group: a long value must not exhaust the regex engine's stack.
  */
-const SHAPE = new RegExp(
-  `^sv1\\.([0-9a-f]{16})\\.(${B64}{16}\\.${B64}{21}${END_4}\\.(?=.)(?:${B64}{4})*(?:${B64}${END_4}|${B64}{2}${END_2})?)$`,
-);
+const SHAPE = /^sv1\.([0-9a-f]{16})\.([A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{21}[AQgw]\.([A-Za-z0-9_-]+))$/;
+/** True when the last character of a base64url text has zero padding bits, so the text is the canonical spelling. */
+function canonicalEnd(text: string): boolean {
+  const last = text.charAt(text.length - 1);
+  switch (text.length % 4) {
+    case 0:
+      return true;
+    case 2:
+      return 'AQgw'.includes(last);
+    case 3:
+      return 'AEIMQUYcgkosw048'.includes(last);
+    default:
+      return false; // a lone character never encodes a whole byte
+  }
+}
+
+/** The key id and the `v2` body of a sealed value, or null for any other text. */
+function parse(text: unknown): { keyId: string; body: string } | null {
+  if (typeof text !== 'string') {
+    return null;
+  }
+  const match = SHAPE.exec(text);
+  if (!match) {
+    return null;
+  }
+  const [, keyId = '', body = '', ciphertext = ''] = match;
+  return canonicalEnd(ciphertext) ? { keyId, body } : null;
+}
 
 function checkField(name: string, value: unknown, required: boolean): void {
   if (typeof value !== 'string') {
@@ -63,8 +85,8 @@ function refOf({ purpose, name }: SealedValueContext): string {
 }
 
 /** True only for the exact shape `sealValue` writes; a plaintext value or a vault row (`v2.`) is false. */
-export function isSealedValue(text: unknown): text is string {
-  return typeof text === 'string' && SHAPE.test(text);
+export function isSealedValue(text: unknown): boolean {
+  return parse(text) !== null;
 }
 
 /**
@@ -89,11 +111,11 @@ function open(
   const fail = (reason: SealedValueUnreadableReason, keyId?: string): never => {
     throw new SecretUnreadableError(refOf(context), keyId === undefined ? { reason } : { reason, keyId });
   };
-  const match = typeof sealed === 'string' ? SHAPE.exec(sealed) : null;
-  if (!match) {
+  const parsed = parse(sealed);
+  if (!parsed) {
     return fail('malformed');
   }
-  const [, keyId = '', body = ''] = match;
+  const { keyId, body } = parsed;
   if (!keyring.knows(keyId)) {
     return fail('unknown_key', keyId);
   }

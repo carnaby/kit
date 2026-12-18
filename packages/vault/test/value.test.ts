@@ -340,13 +340,6 @@ describe('sealed values after review', () => {
     }
   });
 
-  it('is a type guard', () => {
-    const text: unknown = sealValue(k, 'v', CTX);
-    if (isSealedValue(text)) {
-      expectTypeOf(text).toEqualTypeOf<string>();
-    }
-  });
-
   it('isSealedValue is false for a Buffer or a String object holding a sealed value', () => {
     const sealed = sealValue(k, 'v', CTX);
     expect(isSealedValue(Buffer.from(sealed))).toBe(false);
@@ -438,5 +431,48 @@ describe('sealed values after review', () => {
     expect(openValue(ring, resealValue(ring, sealed, CTX), CTX)).toBe(value);
     expect(getResolvedSecretValues()).not.toContain(value);
     expect(sanitize(`log ${value}`)).toBe(`log ${value}`);
+  });
+});
+
+describe('sealed values after re-review', () => {
+  const k = keyring();
+
+  it('opens and checks a value of 4 MiB', () => {
+    const value = 'x'.repeat(4 * 1024 * 1024);
+    const sealed = sealValue(k, value, CTX);
+    expect(isSealedValue(sealed)).toBe(true);
+    expect(openValue(k, sealed, CTX)).toBe(value);
+    expect(resealValue(k, sealed, CTX)).toBe(sealed);
+  });
+
+  it('calls a long non-canonical value malformed, not a RangeError', () => {
+    const sealed = sealValue(k, 'x'.repeat(4 * 1024 * 1024), CTX);
+    for (const bad of [
+      withPart(sealed, 4, flipLastBit),
+      withPart(sealed, 4, (ct) => `${ct}AAA`),
+      withPart(sealed, 4, (ct) => `${ct.slice(0, -1)}!`),
+    ]) {
+      expect(isSealedValue(bad)).toBe(false);
+      expect(reasonOf(() => openValue(k, bad, CTX))).toEqual({ reason: 'malformed' });
+    }
+  });
+
+  it('keeps a string argument a string when it is not sealed', () => {
+    const text: string = 'JBSWY3DPEHPK3PXP';
+    if (!isSealedValue(text)) {
+      expectTypeOf(text).toEqualTypeOf<string>();
+      expect(text.length).toBe(16);
+    }
+  });
+});
+
+describe('sealed value messages without a key id', () => {
+  it('leaves no hole where the key id would be', () => {
+    expect(new SecretUnreadableError('r', { reason: 'unknown_key' }).message).toBe(
+      'Sealed value `r` names a key that is not configured: add it to the previous keys.',
+    );
+    expect(new SecretUnreadableError('r', { reason: 'not_openable' }).message).toBe(
+      'Sealed value `r` does not open: another context, or the stored data changed.',
+    );
   });
 });

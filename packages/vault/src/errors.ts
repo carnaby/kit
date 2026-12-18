@@ -19,14 +19,16 @@ function rowMessage(ref: string): string {
 }
 
 /** What an operator should do about a sealed value; never the value, the stored text or the owner. */
-function sealedValueMessage(ref: string, reason: SealedValueUnreadableReason, keyId = ''): string {
+function sealedValueMessage(ref: string, reason: SealedValueUnreadableReason, keyId?: string): string {
   if (reason === 'malformed') {
     return `Sealed value \`${ref}\` is not in the sealed format: a plaintext value not migrated yet, or a damaged column.`;
   }
   if (reason === 'unknown_key') {
-    return `Sealed value \`${ref}\` names the key ${keyId}, which is not configured: add it to the previous keys.`;
+    const key = keyId ? `the key ${keyId}, which is` : 'a key that is';
+    return `Sealed value \`${ref}\` names ${key} not configured: add it to the previous keys.`;
   }
-  return `Sealed value \`${ref}\` does not open under the key ${keyId}: another context, or the stored data changed.`;
+  const under = keyId ? ` under the key ${keyId}` : '';
+  return `Sealed value \`${ref}\` does not open${under}: another context, or the stored data changed.`;
 }
 
 /**
