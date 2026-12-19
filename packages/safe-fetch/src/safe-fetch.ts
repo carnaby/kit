@@ -41,9 +41,10 @@ export interface SafeFetchOptions {
    * `strict` (the default): at most 5 MB and 10 s (both only lowerable), the body read and redacted of echoed
    * credential values. `streaming`: a 2xx body is streamed as it is (no redaction, no cap unless `maxBytes` sets one,
    * no timeout unless `timeoutMs` sets one). In both, a body outside 2xx is redacted first and then cut to 64 kB (to
-   * `min(maxBytes, 64 kB)` when `maxBytes` is set), read within 10 s when `timeoutMs` is not set; when reading it fails for any reason (a
-   * timeout, a lost connection, a body that does not decode), the response keeps its status and redacted headers
-   * with an empty body, while a caller's abort stays `aborted`. The address checks, redirects, error rewriting and header redaction are the same in both.
+   * `min(maxBytes, 64 kB)` when `maxBytes` is set), read within 10 s when `timeoutMs` is not set; when reading it
+   * fails for any reason (a timeout, a lost connection, a body that does not decode), the response keeps its status
+   * and redacted headers with an empty body, while a caller's abort stays `aborted`. The address checks, redirects,
+   * error rewriting and header redaction are the same in both.
    */
   limits?: 'strict' | 'streaming';
   /**
@@ -309,8 +310,11 @@ export async function safeFetch(
       }
       sent.push(...credentials.map((c) => c.value));
       const { target, headers } = attach(current.url, baseHeaders, credentials, current.index);
-      // Without deflate, which the agent refuses (see `dispatcher.ts`); undici would offer it.
-      headers['accept-encoding'] ??= target.protocol === 'https:' ? 'br, gzip, zstd' : 'gzip';
+      // Without deflate, which the agent refuses (see `dispatcher.ts`); undici would offer it. A ranged request is
+      // left to fetch, which sends `identity` for it.
+      if (headers.range === undefined) {
+        headers['accept-encoding'] ??= target.protocol === 'https:' ? 'br, gzip, zstd' : 'gzip';
+      }
       const response = await undiciFetch(target, {
         method,
         headers,

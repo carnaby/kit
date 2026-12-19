@@ -2,8 +2,8 @@
  * The limits of a request and the response the caller gets: always a new global `Response` without `url`, with
  * echoed values redacted from its headers and status text, and a body read and redacted (2xx in `strict`), streamed
  * as it is, up to `maxBytes` when set (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in
- * both modes). Every read error leaves as a `SafeFetchError`, except while an error body is read: then any failure but the caller's abort
- * gives the response its status and headers with an empty body.
+ * both modes). Every read error leaves as a `SafeFetchError`, except while an error body is read: then any failure
+ * but the caller's abort gives the response its status and headers with an empty body.
  */
 import type { fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError, type StopReason } from './errors.ts';

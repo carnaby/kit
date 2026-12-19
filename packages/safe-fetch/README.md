@@ -308,11 +308,12 @@ console.log(response.status, finalUrl);
   and without `timeoutMs` how long you wait.
 - `content-length` counts the bytes on the wire, so a compressed response whose `content-length` is above
   `maxBytes` is `too_large` even when its decoded body would fit (in both modes).
-- A response encoded with `deflate` is refused with `unsupported_encoding` at its headers, before any of its body is
-  decoded, and `deflate` is left out of the `accept-encoding` sent when you set none (`br, gzip, zstd` over https,
-  `gzip` over plain http). undici inflates `deflate` without backpressure, so a body of tens of kilobytes could take
-  hundreds of megabytes whatever `maxBytes` says. `gzip`, `br` and `zstd` are decoded within the limits. A HEAD
-  request and a response without a body are not affected.
+- A response encoded with `deflate`, whatever its status (a redirect or an error too), is refused with
+  `unsupported_encoding` at its headers, before any of its body is decoded, and `deflate` is left out of the
+  `accept-encoding` sent when you set none (`br, gzip, zstd` over https, `gzip` over plain http; a request with
+  `Range` gets `identity`, as fetch sends it). undici inflates `deflate` without backpressure, so a body of tens of
+  kilobytes could take hundreds of megabytes whatever `maxBytes` says. `gzip`, `br` and `zstd` are decoded within the
+  limits. A HEAD request and a response without a body are not affected.
 
 A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
 64 kB (up to the lower of `maxBytes` and 64 kB when `maxBytes` is set), redacted before it is cut. A body that fits in

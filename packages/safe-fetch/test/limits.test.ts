@@ -1365,7 +1365,7 @@ describe('a cap on streamed bodies', () => {
   it('reports the hop of a redirected request that goes over maxBytes', async () => {
     const server = await startServer((req, res) => {
       if (req.url === '/start') {
-        res.writeHead(302, { location: req.url === '/start' ? '/body' : '/declared' });
+        res.writeHead(302, { location: '/body' });
         res.end();
         return;
       }
@@ -1500,6 +1500,23 @@ describe('content encodings', () => {
         res.end(deflateSync('moved'));
         return;
       }
+      if (req.url === '/to-deflate') {
+        res.writeHead(302, { location: '/deflate' });
+        res.end();
+        return;
+      }
+      if (req.url === '/two-lines') {
+        // Node sends an array as two header lines; deflate is applied last, so fetch would inflate first.
+        res.setHeader('content-encoding', ['gzip', 'deflate']);
+        res.writeHead(200);
+        res.end(deflateSync(gzipSync('x')));
+        return;
+      }
+      if (req.url === '/no-content') {
+        res.writeHead(204, { 'content-encoding': 'deflate' });
+        res.end();
+        return;
+      }
       if (req.url === '/plain' || !coding) {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end('plain');
@@ -1518,7 +1535,7 @@ describe('content encodings', () => {
 
   it('refuses a deflate response before decoding it, in both modes and any spelling', async () => {
     const server = await deflateServer();
-    for (const path of ['/deflate', '/upper', '/stacked', '/last']) {
+    for (const path of ['/deflate', '/upper', '/stacked', '/last', '/two-lines']) {
       await expect(
         safeFetch(`${server.origin}${path}`, undefined, { privateHosts: LOCAL }),
         path,
@@ -1532,8 +1549,11 @@ describe('content encodings', () => {
     }
   });
 
-  it('refuses a deflate body on a redirect too', async () => {
+  it('refuses a deflate body on a redirect too, and a deflate response after one with its hop', async () => {
     const server = await deflateServer();
+    await expect(
+      safeFetch(`${server.origin}/to-deflate`, undefined, { privateHosts: LOCAL }),
+    ).rejects.toEqual(expect.objectContaining({ code: 'unsupported_encoding', phase: 'response', hop: 1 }));
     await expect(safeFetch(`${server.origin}/redirect`, undefined, { privateHosts: LOCAL })).rejects.toEqual(
       REFUSED,
     );
@@ -1544,6 +1564,24 @@ describe('content encodings', () => {
     const res = await safeFetch(`${server.origin}/deflate`, { method: 'HEAD' }, { privateHosts: LOCAL });
     expect(res.status).toBe(200);
     expect(res.body).toBeNull();
+    const none = await safeFetch(`${server.origin}/no-content`, undefined, { privateHosts: LOCAL });
+    expect(none.status).toBe(204);
+  });
+
+  it('sends only identity with a Range request, as fetch does', async () => {
+    const server = await startServer();
+    await safeFetch(`${server.origin}/x`, { headers: { range: 'bytes=0-9' } }, { privateHosts: LOCAL });
+    expect(server.requests[0]?.headers['accept-encoding']).toBe('identity');
+  });
+
+  it('keeps the response timing of the request', async () => {
+    const server = await startServer();
+    performance.clearResourceTimings();
+    await (await safeFetch(`${server.origin}/timed`, undefined, { privateHosts: LOCAL })).text();
+    await new Promise((done) => setTimeout(done, 20));
+    const entry = performance.getEntriesByType('resource').find((e) => e.name.endsWith('/timed'));
+    expect(entry).toBeDefined();
+    expect((entry as unknown as { responseStart: number }).responseStart).toBeGreaterThan(0);
   });
 
   it('does not offer deflate unless the caller asks for it', async () => {
