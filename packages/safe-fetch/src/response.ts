@@ -1,9 +1,9 @@
 /**
  * The limits of a request and the response the caller gets: always a new global `Response` without `url`, with
  * echoed values redacted from its headers and status text, and a body read and redacted (2xx in `strict`), streamed
- * as it is (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in both modes). Every read
- * error leaves as a `SafeFetchError`, except while an error body is read: then any failure but the caller's abort
- * gives the response its status and headers with an empty body.
+ * as it is, up to `maxBytes` when set (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in
+ * both modes). Every read error leaves as a `SafeFetchError`, except while an error body is read: then any failure
+ * but the caller's abort gives the response its status and headers with an empty body.
  */
 import type { fetch as undiciFetch } from 'undici';
 import { rewriteError, SafeFetchError, type StopReason } from './errors.ts';
@@ -14,7 +14,7 @@ type UndiciResponse = Awaited<ReturnType<typeof undiciFetch>>;
 export const STRICT_MAX_BYTES = 5 * 1024 * 1024;
 export const STRICT_TIMEOUT_MS = 10_000;
 export const MAX_REDIRECTS = 3;
-/** An error body (status outside 200-299) is cut to this size and redacted; in `strict` a lower `maxBytes` wins. */
+/** An error body (status outside 200-299) is cut to this size and redacted; a lower `maxBytes`, when set, wins. */
 const ERROR_BODY_MAX_BYTES = 64 * 1024;
 /** The longest delay a Node timer accepts; a larger one fires after 1 ms. */
 export const MAX_TIMER_MS = 2_147_483_647;
@@ -64,7 +64,8 @@ export function combineSignals(caller: AbortSignal | undefined, timeoutMs: numbe
 
 export interface FinalizeContext {
   strict: boolean;
-  maxBytes: number;
+  /** Always set in `strict`; in `streaming` the caller's cap of a 2xx body, or undefined for none. */
+  maxBytes: number | undefined;
   method: string;
   /** Every credential value sent on any hop of this request. */
   values: readonly string[];
@@ -201,8 +202,14 @@ async function truncatedErrorBody(
  * The body as a stream the caller reads, with every read error rewritten: an abort, a timeout or a lost connection
  * while the caller reads is a `SafeFetchError` too, and nothing is read before the caller asks.
  */
-function guardedStream(body: ReadableStream<Uint8Array>, fail: Fail): ReadableStream<Uint8Array> {
+function guardedStream(
+  body: ReadableStream<Uint8Array>,
+  fail: Fail,
+  limit: number | undefined,
+  hop: number,
+): ReadableStream<Uint8Array> {
   const reader = body.getReader();
+  let total = 0;
   return new ReadableStream(
     {
       type: 'bytes',
@@ -215,6 +222,13 @@ function guardedStream(body: ReadableStream<Uint8Array>, fail: Fail): ReadableSt
               controller.byobRequest?.respond(0);
               return;
             }
+            if (limit !== undefined && total + value.byteLength > limit) {
+              // Nothing past the cap goes out, and the connection is closed instead of read on.
+              await reader.cancel().catch(() => undefined);
+              controller.error(tooLarge(hop));
+              return;
+            }
+            total += value.byteLength;
             // A byte stream refuses an empty chunk; read on instead.
             if (value.byteLength > 0) return controller.enqueue(value);
           }
@@ -251,7 +265,10 @@ export async function finalizeResponse(
     }
     if (!response.ok) {
       // Cut, never refused: no `content-length` check, and a lower `maxBytes` of the caller still holds.
-      const limit = context.strict ? Math.min(context.maxBytes, ERROR_BODY_MAX_BYTES) : ERROR_BODY_MAX_BYTES;
+      const limit =
+        context.maxBytes === undefined
+          ? ERROR_BODY_MAX_BYTES
+          : Math.min(context.maxBytes, ERROR_BODY_MAX_BYTES);
       let truncated: Buffer | string;
       try {
         truncated = await truncatedErrorBody(body, limit, context.values, redactor, {
@@ -271,15 +288,18 @@ export async function finalizeResponse(
       }
       return new Response(truncated, init);
     }
-    if (!context.strict) {
-      // A 2xx body in streaming mode goes out as it is: no cap, no redaction.
-      return new Response(body && guardedStream(body, fail), init);
-    }
-    if (Number(response.headers.get('content-length') ?? '0') > context.maxBytes) {
+    if (
+      context.maxBytes !== undefined &&
+      Number(response.headers.get('content-length') ?? '0') > context.maxBytes
+    ) {
       await body?.cancel().catch(() => undefined);
       throw tooLarge(context.hop);
     }
-    const { bytes } = await readCapped(body, context.maxBytes, true, context.hop);
+    if (!context.strict) {
+      // A 2xx body in streaming mode goes out as it is, without redaction, up to `maxBytes` when it is set.
+      return new Response(body && guardedStream(body, fail, context.maxBytes, context.hop), init);
+    }
+    const { bytes } = await readCapped(body, context.maxBytes ?? 0, true, context.hop);
     return new Response(redactedBody(bytes, redactor), init);
   } catch (error) {
     throw fail(error);

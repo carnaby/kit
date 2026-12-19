@@ -57,12 +57,14 @@ console.log(response.ok);
 | `beforeHop`    | none       | Called with every checked hop URL; see "The final URL".                             |
 | `redactValues` | none       | A key an SDK attaches, redacted like credentials; see "Values you attach yourself". |
 | `limits`       | `'strict'` | `'strict'` or `'streaming'`; see "Limits".                                          |
-| `maxBytes`     | 5 MB       | `strict` only. Can only be lowered.                                                 |
+| `maxBytes`     | 5 MB       | `strict`: can only be lowered. `streaming`: caps the 2xx body; none by default.     |
 | `timeoutMs`    | 10 s       | The whole request, body included. In `strict` it can only be lowered.               |
 | `maxRedirects` | 3          | Can only be lowered.                                                                |
 | `userAgent`    | none       | Sent as `User-Agent` unless the caller's headers set one.                           |
 
-A value that is not a finite number is ignored, so no bad option can lift a cap.
+A value that is not a finite number is ignored, so no bad option can lift a cap; the one exception is `maxBytes` in
+`streaming`, where a missing value means no cap and any other value that is not a finite number is refused with
+`failed` before anything is sent.
 
 A global `FormData` body is sent as `multipart/form-data` with its boundary and length, as `fetch` sends it. A
 `content-type` you set yourself is kept as it is, so leave it out for a `FormData` body.
@@ -296,13 +298,27 @@ console.log(response.status, finalUrl);
 
 - `limits: 'strict'` (the default): at most 5 MB and 10 s, a 2xx body is read in full and redacted of echoed
   credential values. It is `strict` unless the option is exactly the string `'streaming'`.
-- `limits: 'streaming'`: a 2xx body is streamed as it is, with no size cap, no redaction and no timeout unless
-  `timeoutMs` sets one. Use it for downloads and server-sent events, with credentials you do not mind in the stream.
+- `limits: 'streaming'`: a 2xx body is streamed as it is, with no redaction, no size cap unless `maxBytes` sets one
+  and no timeout unless `timeoutMs` sets one. Use it for downloads and server-sent events, with credentials you do not
+  mind in the stream.
+- `maxBytes` in `streaming` counts the decoded bytes you read and has no ceiling. A `content-length` above it is
+  `too_large` before you get the response; a body that grows past it fails with `too_large` while you read it, no
+  byte past the cap reaches you, and the connection is closed. Set it, together with `timeoutMs`, whenever you read
+  the whole body into memory (`arrayBuffer()`, `text()`, `json()`): without it, a service decides how much you keep,
+  and without `timeoutMs` how long you wait.
+- `content-length` counts the bytes on the wire, so a compressed response whose `content-length` is above
+  `maxBytes` is `too_large` even when its decoded body would fit (in both modes).
+- A response encoded with `deflate`, whatever its status (a redirect or an error too), is refused with
+  `unsupported_encoding` at its headers, before any of its body is decoded, and `deflate` is left out of the
+  `accept-encoding` sent when you set none (`br, gzip, zstd` over https, `gzip` over plain http; a request with
+  `Range` gets `identity`, as fetch sends it). undici inflates `deflate` without backpressure, so a body of tens of
+  kilobytes could take hundreds of megabytes whatever `maxBytes` says. `gzip`, `br` and `zstd` are decoded within the
+  limits. A HEAD request and a response without a body are not affected.
 
 A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
-64 kB (in `strict`, up to the lower of `maxBytes` and 64 kB), redacted before it is cut. A body that fits in the limit
-plus a slack of 16 bytes per byte of the longest value is redacted whole, as JSON when it is JSON, and then cut; a
-longer one is cut there and redacted as text, so a value cut in half at the limit is still caught in the text
+64 kB (up to the lower of `maxBytes` and 64 kB when `maxBytes` is set), redacted before it is cut. A body that fits in
+the limit plus a slack of 16 bytes per byte of the longest value is redacted whole, as JSON when it is JSON, and then
+cut; a longer one is cut there and redacted as text, so a value cut in half at the limit is still caught in the text
 spellings (a spelling no encoder writes, such as a percent escape with every character as a JSON unicode escape, is
 longer than the slack and can stay partly readable at the cut). A larger error body is cut, not `too_large`, and its
 `content-length` is not compared with the limit. If
@@ -326,6 +342,40 @@ const response = await safeFetch(
 if (response.body) {
   for await (const chunk of response.body) console.log(chunk.byteLength);
 }
+```
+
+### Reading only the start of a body
+
+The package never cuts a 2xx body short for you. To keep only the start of a page (its `<head>`, say), stream it, read
+until you have enough and cancel the rest in `finally`, so an early `return` or a throw closes the connection too.
+Leave `maxBytes` out here, or set it well above what you keep: with it, a page whose `content-length` is above it is
+`too_large` before you read anything. `timeoutMs` bounds the wait. Check `response.ok` first: an error body is not
+the page.
+
+```ts
+import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
+
+const LIMIT = 1024 * 1024;
+const response = await safeFetch('https://example.com/page', undefined, {
+  privateHosts: parsePrivateHosts(undefined),
+  limits: 'streaming',
+  timeoutMs: 10_000,
+});
+if (!response.ok) throw new Error(`Page answered ${response.status}`);
+const chunks: Uint8Array[] = [];
+let length = 0;
+const reader = response.body?.getReader();
+try {
+  while (reader && length < LIMIT) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value.subarray(0, LIMIT - length));
+    length += value.byteLength;
+  }
+} finally {
+  await reader?.cancel();
+}
+const start = Buffer.concat(chunks).toString('utf8'); // may end inside a character
 ```
 
 ## Errors
@@ -352,11 +402,12 @@ not kept either.
 | `blocked_address`        | The address, literal or resolved, is private, local or not allowed by the list.                                                                                                                          |
 | `redirect_rejected`      | A bad `Location`, a redirect from `https` to `http`, or a redirect of a request that is not `GET` or `HEAD`.                                                                                             |
 | `too_many_redirects`     | More redirects than `maxRedirects`.                                                                                                                                                                      |
-| `too_large`              | A 2xx body is over `maxBytes` (`strict`). An error body is cut instead.                                                                                                                                  |
+| `too_large`              | A 2xx body is over `maxBytes` (`strict`, or `streaming` when set). An error body is cut instead.                                                                                                         |
 | `timeout`                | `timeoutMs` ran out, or your own `AbortSignal.timeout(...)` fired.                                                                                                                                       |
 | `aborted`                | Your `AbortSignal` was aborted any other way.                                                                                                                                                            |
 | `connect_failed`         | No connection was opened (refused, no such host, unreachable). Nothing reached the server.                                                                                                               |
 | `connection_lost`        | The connection opened and then broke. The request may have reached the server.                                                                                                                           |
+| `unsupported_encoding`   | The response is encoded with `deflate`; it is refused at its headers.                                                                                                                                    |
 | `failed`                 | Any other failure.                                                                                                                                                                                       |
 
 `reason` tells apart the causes behind two codes:
@@ -395,6 +446,13 @@ try {
 expose the address classification. `redactEcho` and `redactEchoJson` apply the echo redaction to your own text or
 parsed JSON. The `dnsResolver` option and the `DnsResolver` type exist for tests; `@carnaby/vault/testing` has a fake
 resolver.
+
+## TypeScript
+
+The package is ESM only, and its types are published through `exports`. Use `"moduleResolution": "nodenext"` (with
+`"module": "nodenext"`; a CommonJS file then `require`s the package, which Node 24 allows) or `"bundler"` (webpack,
+esbuild, Vite). `"node"` (node10) does not read `exports` and does not find the package; TypeScript 7 removed it.
+`"node16"` refuses to `require` an ES module from a CommonJS file (TS1479). Checked with TypeScript 6.0 and 7.1.
 
 ## What it does not do
 

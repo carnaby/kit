@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { gzipSync } from 'node:zlib';
+import { deflateSync, gzipSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   type CredentialProvider,
@@ -776,7 +776,7 @@ describe('limits, errors and echo redaction', () => {
     await expectStraddlingEchoRedacted('streaming');
   });
 
-  it('streams a 2xx body above 5 MB in streaming mode and truncates a large error body to 64 kB', async () => {
+  it('streams a 2xx body above 5 MB in streaming mode without maxBytes and cuts a large error body to 64 kB', async () => {
     const server = await startServer((req, res) => {
       if (req.url === '/big') {
         res.writeHead(200, { 'content-type': 'application/octet-stream' });
@@ -786,7 +786,7 @@ describe('limits, errors and echo redaction', () => {
       res.writeHead(502, { 'content-type': 'text/plain', 'content-length': String(200 * 1024) });
       res.end(Buffer.alloc(200 * 1024, 97));
     });
-    const streaming = createSafeFetch({ privateHosts: LOCAL, limits: 'streaming', maxBytes: 1024 });
+    const streaming = createSafeFetch({ privateHosts: LOCAL, limits: 'streaming' });
     expect((await (await streaming(`${server.origin}/big`)).arrayBuffer()).byteLength).toBe(6 * 1024 * 1024);
     expect((await (await streaming(`${server.origin}/err`)).text()).length).toBe(64 * 1024);
   });
@@ -1243,5 +1243,358 @@ describe('echo redaction of JSON bodies', () => {
       `{ "echo": ${echo}, "id": 12345678901234567890123, "price": 1.50,\n  "dup": 1, "dup": 2, ${key}: [] }`;
     const server = await bodyServer({ '/x': body(JSON.stringify(`token ${TOKEN}`), `"${TOKEN}"`) });
     expect(await fetchText(`${server.origin}/x`, TOKEN)).toBe(body(`"token ${R}"`, `"${R}"`));
+  });
+});
+
+describe('a cap on streamed bodies', () => {
+  const TOO_LARGE = expect.objectContaining({
+    name: 'SafeFetchError',
+    code: 'too_large',
+    phase: 'response',
+    hop: 0,
+  });
+  const streamed = (url: string, maxBytes: number | undefined, init?: RequestInit) =>
+    safeFetch(url, init, { privateHosts: LOCAL, limits: 'streaming', maxBytes });
+
+  /** A 2xx body written in `chunks`, without content-length. */
+  async function chunkedServer(chunks: Buffer[]): Promise<TestServer> {
+    return startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const next = (i: number): void => {
+        if (i >= chunks.length) {
+          res.end();
+          return;
+        }
+        res.write(chunks[i], () => next(i + 1));
+      };
+      next(0);
+    });
+  }
+
+  it('fails a streamed body over maxBytes with too_large while it is read', async () => {
+    const server = await chunkedServer([Buffer.alloc(1024, 1), Buffer.alloc(1024, 2), Buffer.alloc(1024, 3)]);
+    const res = await streamed(`${server.origin}/x`, 2048);
+    expect(res.status).toBe(200);
+    await expect(res.arrayBuffer()).rejects.toEqual(TOO_LARGE);
+  });
+
+  it('returns a streamed body of exactly maxBytes', async () => {
+    const exact = await chunkedServer([Buffer.alloc(1024, 1), Buffer.alloc(1024, 2)]);
+    expect((await (await streamed(`${exact.origin}/x`, 2048)).arrayBuffer()).byteLength).toBe(2048);
+    const over = await chunkedServer([Buffer.alloc(1024, 1), Buffer.alloc(1025, 2)]);
+    await expect((await streamed(`${over.origin}/x`, 2048)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+  });
+
+  it('never hands out a byte past maxBytes', async () => {
+    const server = await chunkedServer(Array.from({ length: 5 }, (_, i) => Buffer.alloc(600, i)));
+    const reader = (await streamed(`${server.origin}/x`, 1000)).body!.getReader();
+    let delivered = 0;
+    let error: unknown;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        delivered += value.byteLength;
+      }
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toEqual(TOO_LARGE);
+    expect(delivered).toBeLessThanOrEqual(1000);
+  });
+
+  it('counts decoded bytes of a compressed streamed body', async () => {
+    const decoded = Buffer.alloc(1024 * 1024, 0);
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' });
+      res.end(gzipSync(decoded));
+    });
+    await expect((await streamed(`${server.origin}/x`, 64 * 1024)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+    const whole = await (await streamed(`${server.origin}/x`, 2 * 1024 * 1024)).arrayBuffer();
+    expect(whole.byteLength).toBe(decoded.length);
+  });
+
+  it('fails before returning when content-length is over maxBytes', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '4096' });
+      res.end(Buffer.alloc(4096, 1));
+    });
+    await expect(streamed(`${server.origin}/x`, 1024)).rejects.toEqual(TOO_LARGE);
+  });
+
+  it('closes the connection of an endless streamed body at maxBytes', async () => {
+    let closed!: () => void;
+    const socketClosed = new Promise<void>((done) => {
+      closed = done;
+    });
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const timer = setInterval(() => res.write(Buffer.alloc(16 * 1024, 1)), 10);
+      res.on('close', () => {
+        clearInterval(timer);
+        closed();
+      });
+    });
+    await expect((await streamed(`${server.origin}/x`, 64 * 1024)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+    let timeout: NodeJS.Timeout | undefined;
+    const stillOpen = new Promise<string>((done) => {
+      timeout = setTimeout(() => done('still open'), 2_000);
+    });
+    expect(await Promise.race([socketClosed.then(() => 'closed'), stillOpen])).toBe('closed');
+    clearTimeout(timeout);
+  });
+
+  it('applies maxBytes to a BYOB reader', async () => {
+    const server = await chunkedServer(Array.from({ length: 5 }, (_, i) => Buffer.alloc(600, i)));
+    const reader = (await streamed(`${server.origin}/x`, 1000)).body!.getReader({ mode: 'byob' });
+    let delivered = 0;
+    let error: unknown;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read(new Uint8Array(256));
+        if (done) break;
+        delivered += value.byteLength;
+      }
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toEqual(TOO_LARGE);
+    expect(delivered).toBeLessThanOrEqual(1000);
+  });
+
+  it('reports the hop of a redirected request that goes over maxBytes', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/body' });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-declared') {
+        res.writeHead(302, { location: '/declared' });
+        res.end();
+        return;
+      }
+      if (req.url === '/declared') {
+        res.writeHead(200, { 'content-length': '4096' });
+        res.end(Buffer.alloc(4096, 1));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.write(Buffer.alloc(1024, 1), () => res.end(Buffer.alloc(1024, 2)));
+    });
+    const HOP_1 = expect.objectContaining({ code: 'too_large', phase: 'response', hop: 1 });
+    await expect((await streamed(`${server.origin}/start`, 1500)).arrayBuffer()).rejects.toEqual(HOP_1);
+    await expect(streamed(`${server.origin}/to-declared`, 1500)).rejects.toEqual(HOP_1);
+  });
+
+  it('closes the connection when the caller cancels a streamed body', async () => {
+    let closed!: () => void;
+    const socketClosed = new Promise<void>((done) => {
+      closed = done;
+    });
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const timer = setInterval(() => res.write(Buffer.alloc(16 * 1024, 1)), 10);
+      res.on('close', () => {
+        clearInterval(timer);
+        closed();
+      });
+    });
+    const reader = (await streamed(`${server.origin}/x`, undefined)).body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
+    let timeout: NodeJS.Timeout | undefined;
+    const stillOpen = new Promise<string>((done) => {
+      timeout = setTimeout(() => done('still open'), 2_000);
+    });
+    expect(await Promise.race([socketClosed.then(() => 'closed'), stillOpen])).toBe('closed');
+    clearTimeout(timeout);
+  });
+
+  it('cuts a streamed error body to maxBytes when lower than 64 kB', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(Buffer.alloc(10 * 1024, 97));
+    });
+    const res = await streamed(`${server.origin}/err`, 1024);
+    expect(res.status).toBe(500);
+    const length = (await res.arrayBuffer()).byteLength;
+    expect(length).toBeGreaterThan(0);
+    expect(length).toBeLessThanOrEqual(1024);
+  });
+
+  it('treats maxBytes 0 as no body allowed', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/none') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '4096' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(req.url === '/empty' ? '' : 'x');
+    });
+    expect((await (await streamed(`${server.origin}/empty`, 0)).arrayBuffer()).byteLength).toBe(0);
+    await expect((await streamed(`${server.origin}/one`, 0)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+    expect((await streamed(`${server.origin}/none`, 0)).body).toBeNull();
+    expect((await streamed(`${server.origin}/one`, 0, { method: 'HEAD' })).body).toBeNull();
+  });
+
+  it('refuses a maxBytes in streaming that is not a finite number, before any connection', async () => {
+    const server = await startServer();
+    const INVALID = expect.objectContaining({ name: 'SafeFetchError', code: 'failed', phase: 'url', hop: 0 });
+    for (const maxBytes of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '1000',
+      null,
+      1000n,
+      true,
+      {},
+    ]) {
+      await expect(streamed(`${server.origin}/x`, maxBytes as number), String(maxBytes)).rejects.toEqual(
+        INVALID,
+      );
+    }
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('keeps no cap for a missing maxBytes and no ceiling on a set one', async () => {
+    const big = 6 * 1024 * 1024;
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.alloc(big, 1));
+    });
+    for (const maxBytes of [undefined, 8 * 1024 * 1024]) {
+      const length = (await (await streamed(`${server.origin}/x`, maxBytes)).arrayBuffer()).byteLength;
+      expect(length, String(maxBytes)).toBe(big);
+    }
+  });
+});
+
+describe('content encodings', () => {
+  const REFUSED = expect.objectContaining({
+    name: 'SafeFetchError',
+    code: 'unsupported_encoding',
+    phase: 'response',
+    hop: 0,
+  });
+
+  /** A response of 32 MB of zeros, deflated to about 32 kB, under the given content-encoding header. */
+  async function deflateServer(): Promise<TestServer> {
+    const deflated = deflateSync(Buffer.alloc(32 * 1024 * 1024));
+    return startServer((req, res) => {
+      const coding = {
+        '/deflate': 'deflate',
+        '/upper': 'DEFLATE',
+        '/stacked': 'deflate, gzip',
+        '/last': 'gzip, deflate',
+      }[req.url ?? ''];
+      if (req.url === '/redirect') {
+        res.writeHead(302, { location: '/plain', 'content-encoding': 'deflate' });
+        res.end(deflateSync('moved'));
+        return;
+      }
+      if (req.url === '/to-deflate') {
+        res.writeHead(302, { location: '/deflate' });
+        res.end();
+        return;
+      }
+      if (req.url === '/two-lines') {
+        // Node sends an array as two header lines; deflate is applied last, so fetch would inflate first.
+        res.setHeader('content-encoding', ['gzip', 'deflate']);
+        res.writeHead(200);
+        res.end(deflateSync(gzipSync('x')));
+        return;
+      }
+      if (req.url === '/no-content') {
+        res.writeHead(204, { 'content-encoding': 'deflate' });
+        res.end();
+        return;
+      }
+      if (req.url === '/plain' || !coding) {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('plain');
+        return;
+      }
+      const body =
+        coding === 'deflate, gzip'
+          ? gzipSync(deflated)
+          : coding === 'gzip, deflate'
+            ? deflateSync(gzipSync('x'))
+            : deflated;
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': coding });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    });
+  }
+
+  it('refuses a deflate response before decoding it, in both modes and any spelling', async () => {
+    const server = await deflateServer();
+    for (const path of ['/deflate', '/upper', '/stacked', '/last', '/two-lines']) {
+      await expect(
+        safeFetch(`${server.origin}${path}`, undefined, { privateHosts: LOCAL }),
+        path,
+      ).rejects.toEqual(REFUSED);
+      const streaming = safeFetch(`${server.origin}${path}`, undefined, {
+        privateHosts: LOCAL,
+        limits: 'streaming',
+        maxBytes: 1024,
+      });
+      await expect(streaming, path).rejects.toEqual(REFUSED);
+    }
+  });
+
+  it('refuses a deflate body on a redirect too, and a deflate response after one with its hop', async () => {
+    const server = await deflateServer();
+    await expect(
+      safeFetch(`${server.origin}/to-deflate`, undefined, { privateHosts: LOCAL }),
+    ).rejects.toEqual(expect.objectContaining({ code: 'unsupported_encoding', phase: 'response', hop: 1 }));
+    await expect(safeFetch(`${server.origin}/redirect`, undefined, { privateHosts: LOCAL })).rejects.toEqual(
+      REFUSED,
+    );
+  });
+
+  it('lets a HEAD request through whatever encoding the response names', async () => {
+    const server = await deflateServer();
+    const res = await safeFetch(`${server.origin}/deflate`, { method: 'HEAD' }, { privateHosts: LOCAL });
+    expect(res.status).toBe(200);
+    expect(res.body).toBeNull();
+    const none = await safeFetch(`${server.origin}/no-content`, undefined, { privateHosts: LOCAL });
+    expect(none.status).toBe(204);
+  });
+
+  it('sends only identity with a Range request, as fetch does', async () => {
+    const server = await startServer();
+    await safeFetch(`${server.origin}/x`, { headers: { range: 'bytes=0-9' } }, { privateHosts: LOCAL });
+    expect(server.requests[0]?.headers['accept-encoding']).toBe('identity');
+  });
+
+  it('keeps the response timing of the request', async () => {
+    const server = await startServer();
+    performance.clearResourceTimings();
+    await (await safeFetch(`${server.origin}/timed`, undefined, { privateHosts: LOCAL })).text();
+    await new Promise((done) => setTimeout(done, 20));
+    const entry = performance.getEntriesByType('resource').find((e) => e.name.endsWith('/timed'));
+    expect(entry).toBeDefined();
+    expect((entry as unknown as { responseStart: number }).responseStart).toBeGreaterThan(0);
+  });
+
+  it('does not offer deflate unless the caller asks for it', async () => {
+    const server = await startServer();
+    await safeFetch(`${server.origin}/x`, undefined, { privateHosts: LOCAL });
+    const offered = String(server.requests[0]?.headers['accept-encoding'] ?? '');
+    expect(offered).toContain('gzip');
+    expect(offered).not.toContain('deflate');
+    await safeFetch(
+      `${server.origin}/x`,
+      { headers: { 'accept-encoding': 'identity' } },
+      { privateHosts: LOCAL },
+    );
+    expect(server.requests[1]?.headers['accept-encoding']).toBe('identity');
   });
 });

@@ -39,16 +39,20 @@ export interface SafeFetchOptions {
   beforeHop?: HopGuard;
   /**
    * `strict` (the default): at most 5 MB and 10 s (both only lowerable), the body read and redacted of echoed
-   * credential values. `streaming`: a 2xx body is streamed as it is (no cap, no redaction, no timeout unless
-   * `timeoutMs` sets one). In both, a body outside 2xx is redacted first and then cut to 64 kB (in `strict` to
-   * `min(maxBytes, 64 kB)`), read within 10 s when `timeoutMs` is not set; when reading it fails for any reason (a
-   * timeout, a lost connection, a body that does not decode), the response keeps its status and redacted headers
-   * with an empty body, while a caller's abort stays `aborted`. The address checks, redirects, error rewriting and header redaction are the same in both.
+   * credential values. `streaming`: a 2xx body is streamed as it is (no redaction, no cap unless `maxBytes` sets one,
+   * no timeout unless `timeoutMs` sets one). In both, a body outside 2xx is redacted first and then cut to 64 kB (to
+   * `min(maxBytes, 64 kB)` when `maxBytes` is set), read within 10 s when `timeoutMs` is not set; when reading it
+   * fails for any reason (a timeout, a lost connection, a body that does not decode), the response keeps its status
+   * and redacted headers with an empty body, while a caller's abort stays `aborted`. The address checks, redirects,
+   * error rewriting and header redaction are the same in both.
    */
   limits?: 'strict' | 'streaming';
   /**
-   * `strict` only: at most 5 MB (the default); a higher value is capped. It also bounds an error body, which is cut
-   * to `min(maxBytes, 64 kB)`.
+   * `strict`: at most 5 MB (the default); a higher value is capped. `streaming`: caps the decoded 2xx body, with no
+   * default and no ceiling; a declared `content-length` above it is `too_large` at once, and a body that grows past it
+   * fails with `too_large` while it is read, no byte past the cap is handed out and the connection is closed; a value
+   * that is not a finite number is refused (`failed`) instead of read as no cap. In both
+   * modes a set value also bounds an error body, which is cut to `min(maxBytes, 64 kB)`.
    */
   maxBytes?: number;
   /**
@@ -197,6 +201,18 @@ export function withoutEchoedHost(error: SafeFetchError, sent: readonly string[]
 }
 
 /**
+ * `maxBytes` of a `streaming` request: missing means no cap, so anything else that is not a finite number is refused
+ * rather than read as no cap (in `strict` such a value falls back to the 5 MB default instead).
+ */
+function streamingMaxBytesOf(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new SafeFetchError('failed', 'maxBytes must be a finite number', { hop: 0, phase: 'url' });
+  }
+  return raw;
+}
+
+/**
  * `redactValues` as a list of strings. Indexed, so a hole of a sparse array is refused too; nothing of the value
  * goes into the error.
  */
@@ -256,7 +272,10 @@ export async function safeFetch(
     const request = init ?? {};
     // Fails closed: anything but exactly 'streaming' keeps the strict caps.
     const strict = options.limits !== 'streaming';
-    const maxBytes = lowerOnly(options.maxBytes, STRICT_MAX_BYTES) ?? STRICT_MAX_BYTES;
+    // `strict`: at most 5 MB, the default. `streaming`: the caller's cap, no ceiling, none by default.
+    const maxBytes = strict
+      ? (lowerOnly(options.maxBytes, STRICT_MAX_BYTES) ?? STRICT_MAX_BYTES)
+      : lowerOnly(streamingMaxBytesOf(options.maxBytes), Number.MAX_SAFE_INTEGER);
     const timeoutMs = strict
       ? (lowerOnly(options.timeoutMs, STRICT_TIMEOUT_MS) ?? STRICT_TIMEOUT_MS)
       : lowerOnly(options.timeoutMs, MAX_TIMER_MS);
@@ -291,6 +310,11 @@ export async function safeFetch(
       }
       sent.push(...credentials.map((c) => c.value));
       const { target, headers } = attach(current.url, baseHeaders, credentials, current.index);
+      // Without deflate, which the agent refuses (see `dispatcher.ts`); undici would offer it. A ranged request is
+      // left to fetch, which sends `identity` for it.
+      if (headers.range === undefined) {
+        headers['accept-encoding'] ??= target.protocol === 'https:' ? 'br, gzip, zstd' : 'gzip';
+      }
       const response = await undiciFetch(target, {
         method,
         headers,

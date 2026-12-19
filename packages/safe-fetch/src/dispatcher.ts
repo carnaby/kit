@@ -6,6 +6,7 @@ import { lookup as dnsLookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
 import { Agent, type Dispatcher } from 'undici';
 import { isMetadataAddress, isPrivateAddress } from './addresses.ts';
+import { UNSUPPORTED_ENCODING_CODE } from './errors.ts';
 import type { HopMode } from './hop.ts';
 import type { PrivateHosts } from './private-hosts.ts';
 import type { DnsResolver } from './types.ts';
@@ -53,10 +54,92 @@ export function guardedLookup(
   };
 }
 
+/** Statuses whose response has no body, as undici's fetch decides before it decodes one. */
+const NO_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/** Whether a response that fetch would decode names `deflate` among its content codings (case-insensitive). */
+function decodesDeflate(method: string, statusCode: number, headers: Record<string, unknown>): boolean {
+  if (method === 'HEAD' || method === 'CONNECT' || NO_BODY_STATUSES.has(statusCode)) return false;
+  const raw = headers['content-encoding'];
+  const value = Array.isArray(raw) ? raw.join(',') : typeof raw === 'string' ? raw : '';
+  return value
+    .toLowerCase()
+    .split(',')
+    .some((coding) => coding.trim() === 'deflate');
+}
+
+/**
+ * Passes every event on to the handler, except a response whose body fetch would inflate: undici's inflate stream
+ * pushes its output without backpressure and keeps inflating after a cancel, so a small deflate body can take
+ * hundreds of megabytes whatever the caller's limit. Such a response is aborted at its headers, before any of its
+ * body is decoded.
+ */
+class RefuseDeflate implements Dispatcher.DispatchHandler {
+  readonly #handler: Dispatcher.DispatchHandler;
+  readonly #method: string;
+
+  constructor(handler: Dispatcher.DispatchHandler, method: string) {
+    this.#handler = handler;
+    this.#method = method.toUpperCase();
+  }
+
+  onRequestStart(controller: Dispatcher.DispatchController, context: unknown): void {
+    this.#handler.onRequestStart?.(controller, context);
+  }
+
+  onRequestUpgrade(
+    ...args: Parameters<NonNullable<Dispatcher.DispatchHandler['onRequestUpgrade']>>
+  ): unknown {
+    return this.#handler.onRequestUpgrade?.(...args);
+  }
+
+  onResponseStarted(): void {
+    this.#handler.onResponseStarted?.();
+  }
+
+  onResponseStart(
+    controller: Dispatcher.DispatchController,
+    statusCode: number,
+    headers: Parameters<NonNullable<Dispatcher.DispatchHandler['onResponseStart']>>[2],
+    statusMessage?: string,
+  ): void {
+    if (statusCode >= 200 && decodesDeflate(this.#method, statusCode, headers)) {
+      controller.abort(
+        Object.assign(new Error('Refused content encoding'), { code: UNSUPPORTED_ENCODING_CODE }),
+      );
+      return;
+    }
+    this.#handler.onResponseStart?.(controller, statusCode, headers, statusMessage);
+  }
+
+  onResponseData(controller: Dispatcher.DispatchController, chunk: Buffer): void {
+    this.#handler.onResponseData?.(controller, chunk);
+  }
+
+  onResponseEnd(...args: Parameters<NonNullable<Dispatcher.DispatchHandler['onResponseEnd']>>): void {
+    this.#handler.onResponseEnd?.(...args);
+  }
+
+  onResponseError(controller: Dispatcher.DispatchController, error: Error): void {
+    this.#handler.onResponseError?.(controller, error);
+  }
+
+  onBodySent(chunk: Buffer): void {
+    this.#handler.onBodySent?.(chunk);
+  }
+
+  onRequestSent(): void {
+    this.#handler.onRequestSent?.();
+  }
+}
+
+const refuseDeflate: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (options, handler) =>
+  dispatch(options, new RefuseDeflate(handler, options.method ?? 'GET'));
+
 /** The agents of one DNS source: one per mode for each policy object, and one per mode for no policy at all. */
 interface AgentSlots {
-  byPolicy: WeakMap<PrivateHosts, Map<HopMode, Agent>>;
-  withoutPolicy: Map<HopMode, Agent>;
+  byPolicy: WeakMap<PrivateHosts, Map<HopMode, Dispatcher>>;
+  withoutPolicy: Map<HopMode, Dispatcher>;
 }
 
 const newSlots = (): AgentSlots => ({ byPolicy: new WeakMap(), withoutPolicy: new Map() });
@@ -68,7 +151,7 @@ const resolverSlots = new WeakMap<DnsResolver, AgentSlots>();
 /**
  * The agent for one hop: it connects through `guardedLookup` with exactly this mode, policy and resolver. Agents are
  * kept per policy object, so two policies in one process never share a connection or a lookup, and a policy that is
- * no longer referenced takes its agents with it.
+ * no longer referenced takes its agents with it. Every agent refuses a deflate-encoded response (`RefuseDeflate`).
  */
 export function dispatcherFor(
   mode: HopMode,
@@ -87,7 +170,9 @@ export function dispatcherFor(
   }
   let agent = modes.get(mode);
   if (!agent) {
-    agent = new Agent({ connect: { lookup: guardedLookup(mode, privateHosts, resolve) } });
+    agent = new Agent({ connect: { lookup: guardedLookup(mode, privateHosts, resolve) } }).compose(
+      refuseDeflate,
+    );
     modes.set(mode, agent);
   }
   return agent;
