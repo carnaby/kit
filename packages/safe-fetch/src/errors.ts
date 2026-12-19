@@ -10,6 +10,7 @@ export const SAFE_FETCH_ERROR_CODES = [
   'aborted',
   'connect_failed',
   'connection_lost',
+  'unsupported_encoding',
   'failed',
 ] as const;
 export type SafeFetchErrorCode = (typeof SAFE_FETCH_ERROR_CODES)[number];
@@ -73,6 +74,10 @@ export class SafeFetchError extends Error {
 
 export const BLOCKED_ADDRESS_MESSAGE = 'Address is in a private or local network';
 export const PLAIN_HTTP_MESSAGE = 'Plain http:// is allowed only for listed private hosts';
+/** The code of the error the agent's interceptor aborts a response with when its body is deflate-encoded. */
+export const UNSUPPORTED_ENCODING_CODE = 'ECARNABY_UNSUPPORTED_ENCODING';
+export const UNSUPPORTED_ENCODING_MESSAGE =
+  'The response uses a content encoding that is not accepted (deflate)';
 export const PORT_MESSAGE =
   'Only the default HTTPS port is allowed, other ports only for hosts listed with them';
 
@@ -157,6 +162,12 @@ export function rewriteError(
         : new SafeFetchError('port_not_allowed', PORT_MESSAGE, { hop, phase: 'dns', host });
     }
     return new SafeFetchError('blocked_address', BLOCKED_ADDRESS_MESSAGE, { hop, phase: 'dns', host });
+  }
+  if (codes.includes(UNSUPPORTED_ENCODING_CODE)) {
+    return new SafeFetchError('unsupported_encoding', UNSUPPORTED_ENCODING_MESSAGE, {
+      hop,
+      phase: 'response',
+    });
   }
   if (codes.length > 0 && codes.every((code) => CONNECT_PHASE_CODES.has(code))) {
     return new SafeFetchError('connect_failed', 'Request failed', { hop, phase: 'connect' });

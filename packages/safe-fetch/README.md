@@ -57,12 +57,14 @@ console.log(response.ok);
 | `beforeHop`    | none       | Called with every checked hop URL; see "The final URL".                             |
 | `redactValues` | none       | A key an SDK attaches, redacted like credentials; see "Values you attach yourself". |
 | `limits`       | `'strict'` | `'strict'` or `'streaming'`; see "Limits".                                          |
-| `maxBytes`     | 5 MB       | `strict`: can only be lowered. `streaming`: caps the 2xx body; no default, no cap.  |
+| `maxBytes`     | 5 MB       | `strict`: can only be lowered. `streaming`: caps the 2xx body; none by default.     |
 | `timeoutMs`    | 10 s       | The whole request, body included. In `strict` it can only be lowered.               |
 | `maxRedirects` | 3          | Can only be lowered.                                                                |
 | `userAgent`    | none       | Sent as `User-Agent` unless the caller's headers set one.                           |
 
-A value that is not a finite number is ignored, so no bad option can lift a cap.
+A value that is not a finite number is ignored, so no bad option can lift a cap; the one exception is `maxBytes` in
+`streaming`, where a missing value means no cap and any other value that is not a finite number is refused with
+`failed` before anything is sent.
 
 A global `FormData` body is sent as `multipart/form-data` with its boundary and length, as `fetch` sends it. A
 `content-type` you set yourself is kept as it is, so leave it out for a `FormData` body.
@@ -301,8 +303,16 @@ console.log(response.status, finalUrl);
   mind in the stream.
 - `maxBytes` in `streaming` counts the decoded bytes you read and has no ceiling. A `content-length` above it is
   `too_large` before you get the response; a body that grows past it fails with `too_large` while you read it, no
-  byte past the cap reaches you, and the connection is closed. Set it whenever you read the whole body into memory
-  (`arrayBuffer()`, `text()`, `json()`): without it, a service decides how much you keep.
+  byte past the cap reaches you, and the connection is closed. Set it, together with `timeoutMs`, whenever you read
+  the whole body into memory (`arrayBuffer()`, `text()`, `json()`): without it, a service decides how much you keep,
+  and without `timeoutMs` how long you wait.
+- `content-length` counts the bytes on the wire, so a compressed response whose `content-length` is above
+  `maxBytes` is `too_large` even when its decoded body would fit (in both modes).
+- A response encoded with `deflate` is refused with `unsupported_encoding` at its headers, before any of its body is
+  decoded, and `deflate` is left out of the `accept-encoding` sent when you set none (`br, gzip, zstd` over https,
+  `gzip` over plain http). undici inflates `deflate` without backpressure, so a body of tens of kilobytes could take
+  hundreds of megabytes whatever `maxBytes` says. `gzip`, `br` and `zstd` are decoded within the limits. A HEAD
+  request and a response without a body are not affected.
 
 A body outside 2xx (including a 3xx without a `Location`) is an error body, and both modes read it the same way: up to
 64 kB (up to the lower of `maxBytes` and 64 kB when `maxBytes` is set), redacted before it is cut. A body that fits in
@@ -336,7 +346,10 @@ if (response.body) {
 ### Reading only the start of a body
 
 The package never cuts a 2xx body short for you. To keep only the start of a page (its `<head>`, say), stream it, read
-until you have enough and cancel the rest; the connection is closed. Keep `maxBytes` and `timeoutMs` as a backstop.
+until you have enough and cancel the rest in `finally`, so an early `return` or a throw closes the connection too.
+Leave `maxBytes` out here, or set it well above what you keep: with it, a page whose `content-length` is above it is
+`too_large` before you read anything. `timeoutMs` bounds the wait. Check `response.ok` first: an error body is not
+the page.
 
 ```ts
 import { parsePrivateHosts, safeFetch } from '@carnaby/safe-fetch';
@@ -345,19 +358,22 @@ const LIMIT = 1024 * 1024;
 const response = await safeFetch('https://example.com/page', undefined, {
   privateHosts: parsePrivateHosts(undefined),
   limits: 'streaming',
-  maxBytes: 10 * 1024 * 1024,
   timeoutMs: 10_000,
 });
+if (!response.ok) throw new Error(`Page answered ${response.status}`);
 const chunks: Uint8Array[] = [];
 let length = 0;
 const reader = response.body?.getReader();
-while (reader && length < LIMIT) {
-  const { done, value } = await reader.read();
-  if (done) break;
-  chunks.push(value.subarray(0, LIMIT - length));
-  length += value.byteLength;
+try {
+  while (reader && length < LIMIT) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value.subarray(0, LIMIT - length));
+    length += value.byteLength;
+  }
+} finally {
+  await reader?.cancel();
 }
-await reader?.cancel();
 const start = Buffer.concat(chunks).toString('utf8'); // may end inside a character
 ```
 
@@ -390,6 +406,7 @@ not kept either.
 | `aborted`                | Your `AbortSignal` was aborted any other way.                                                                                                                                                            |
 | `connect_failed`         | No connection was opened (refused, no such host, unreachable). Nothing reached the server.                                                                                                               |
 | `connection_lost`        | The connection opened and then broke. The request may have reached the server.                                                                                                                           |
+| `unsupported_encoding`   | The response is encoded with `deflate`; it is refused at its headers.                                                                                                                                    |
 | `failed`                 | Any other failure.                                                                                                                                                                                       |
 
 `reason` tells apart the causes behind two codes:

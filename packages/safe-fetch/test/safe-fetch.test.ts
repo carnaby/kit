@@ -274,6 +274,7 @@ describe('credential attachment and redirects', () => {
       'aborted',
       'connect_failed',
       'connection_lost',
+      'unsupported_encoding',
       'failed',
     ]);
     expect(SAFE_FETCH_PHASES).toEqual(['url', 'dns', 'connect', 'response']);

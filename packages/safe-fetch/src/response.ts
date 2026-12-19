@@ -1,8 +1,8 @@
 /**
  * The limits of a request and the response the caller gets: always a new global `Response` without `url`, with
  * echoed values redacted from its headers and status text, and a body read and redacted (2xx in `strict`), streamed
- * as it is, up to `maxBytes` when set (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in both modes). Every read
- * error leaves as a `SafeFetchError`, except while an error body is read: then any failure but the caller's abort
+ * as it is, up to `maxBytes` when set (2xx in `streaming`), or cut to at most 64 kB and redacted (an error body, in
+ * both modes). Every read error leaves as a `SafeFetchError`, except while an error body is read: then any failure but the caller's abort
  * gives the response its status and headers with an empty body.
  */
 import type { fetch as undiciFetch } from 'undici';
@@ -14,7 +14,7 @@ type UndiciResponse = Awaited<ReturnType<typeof undiciFetch>>;
 export const STRICT_MAX_BYTES = 5 * 1024 * 1024;
 export const STRICT_TIMEOUT_MS = 10_000;
 export const MAX_REDIRECTS = 3;
-/** An error body (status outside 200-299) is cut to this size and redacted; in `strict` a lower `maxBytes` wins. */
+/** An error body (status outside 200-299) is cut to this size and redacted; a lower `maxBytes`, when set, wins. */
 const ERROR_BODY_MAX_BYTES = 64 * 1024;
 /** The longest delay a Node timer accepts; a larger one fires after 1 ms. */
 export const MAX_TIMER_MS = 2_147_483_647;
