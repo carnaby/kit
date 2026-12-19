@@ -401,8 +401,15 @@ const url = 'https://api.example.com/v1/'; // the address the SDK will call
 
 const sdk = await vaultSdkCredential({ resolver, ref: 'llm-api-key', use, url });
 const fetch = createSafeFetch({ privateHosts, beforeHop: sdk.beforeHop, redactValues: sdk.redactValues });
-// Give the SDK both: new SdkClient({ apiKey: sdk.value, fetch })
+// Give the SDK both, and set its base URL and other credentials explicitly:
+// new SdkClient({ apiKey: sdk.value, fetch, baseURL: url, authToken: null })
 ```
+
+Many SDKs read a base URL and an extra credential from the environment when you leave them out (for example
+`<VENDOR>_BASE_URL` and `<VENDOR>_AUTH_TOKEN`). The binding still refuses to send the key anywhere else, but a base
+URL from the environment then fails with a binding error that is hard to trace, and a token from the environment is
+sent next to the key. Pass the base URL (the same `url` you gave `vaultSdkCredential`) and turn off every credential
+you do not use, as the SDK allows (often `authToken: null`).
 
 `resolveForHttp(ref, url, use, options)` and `checkHttpUse(ref, url, use, options)` take `ResolveOptions` as a
 required fourth argument, with an optional `redact?: (text: string) => string` function. It is applied to the
@@ -550,9 +557,9 @@ their message.
 
 - An opened value does not join the process redaction set (`sanitize`): it is never sent anywhere, so it cannot be
   echoed back. Keep it out of your logs yourself.
-- `isSealedValue(text)` is a type guard that is true only for the exact shape `sealValue` writes: canonical base64url,
-  so every sealed value has one spelling. A plaintext value, a vault row (`v2.…`), a `Buffer` or anything else is
-  false.
+- `isSealedValue(text)` returns a plain `boolean` (it does not narrow the type of `text`). It is true only for the
+  exact shape `sealValue` writes: canonical base64url, so every sealed value has one spelling. A plaintext value, a
+  vault row (`v2.…`), a `Buffer` or anything else is false.
 - **Migrating plaintext values:** in one transaction, lock the rows, skip `NULL` and empty columns (they hold no
   value), seal every other value for which `isSealedValue` is false, and write it back. After the migration, accept
   only sealed values.
