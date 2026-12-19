@@ -1,5 +1,12 @@
 # @carnaby/vault
 
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [b0dce35]
+  - @carnaby/safe-fetch@0.2.0
+
 ## 0.2.1
 
 ### Patch Changes
