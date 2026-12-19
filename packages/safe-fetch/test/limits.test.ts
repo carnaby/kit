@@ -776,7 +776,7 @@ describe('limits, errors and echo redaction', () => {
     await expectStraddlingEchoRedacted('streaming');
   });
 
-  it('streams a 2xx body above 5 MB in streaming mode and truncates a large error body to 64 kB', async () => {
+  it('streams a 2xx body above 5 MB in streaming mode without maxBytes and cuts a large error body to 64 kB', async () => {
     const server = await startServer((req, res) => {
       if (req.url === '/big') {
         res.writeHead(200, { 'content-type': 'application/octet-stream' });
@@ -786,7 +786,7 @@ describe('limits, errors and echo redaction', () => {
       res.writeHead(502, { 'content-type': 'text/plain', 'content-length': String(200 * 1024) });
       res.end(Buffer.alloc(200 * 1024, 97));
     });
-    const streaming = createSafeFetch({ privateHosts: LOCAL, limits: 'streaming', maxBytes: 1024 });
+    const streaming = createSafeFetch({ privateHosts: LOCAL, limits: 'streaming' });
     expect((await (await streaming(`${server.origin}/big`)).arrayBuffer()).byteLength).toBe(6 * 1024 * 1024);
     expect((await (await streaming(`${server.origin}/err`)).text()).length).toBe(64 * 1024);
   });
@@ -1243,5 +1243,154 @@ describe('echo redaction of JSON bodies', () => {
       `{ "echo": ${echo}, "id": 12345678901234567890123, "price": 1.50,\n  "dup": 1, "dup": 2, ${key}: [] }`;
     const server = await bodyServer({ '/x': body(JSON.stringify(`token ${TOKEN}`), `"${TOKEN}"`) });
     expect(await fetchText(`${server.origin}/x`, TOKEN)).toBe(body(`"token ${R}"`, `"${R}"`));
+  });
+});
+
+describe('a cap on streamed bodies', () => {
+  const TOO_LARGE = expect.objectContaining({ name: 'SafeFetchError', code: 'too_large', phase: 'response' });
+  const streamed = (url: string, maxBytes: number | undefined, init?: RequestInit) =>
+    safeFetch(url, init, { privateHosts: LOCAL, limits: 'streaming', maxBytes });
+
+  /** A 2xx body written in `chunks`, without content-length. */
+  async function chunkedServer(chunks: Buffer[]): Promise<TestServer> {
+    return startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const next = (i: number): void => {
+        if (i >= chunks.length) {
+          res.end();
+          return;
+        }
+        res.write(chunks[i], () => next(i + 1));
+      };
+      next(0);
+    });
+  }
+
+  it('fails a streamed body over maxBytes with too_large while it is read', async () => {
+    const server = await chunkedServer([Buffer.alloc(1024, 1), Buffer.alloc(1024, 2), Buffer.alloc(1024, 3)]);
+    const res = await streamed(`${server.origin}/x`, 2048);
+    expect(res.status).toBe(200);
+    await expect(res.arrayBuffer()).rejects.toEqual(TOO_LARGE);
+  });
+
+  it('returns a streamed body of exactly maxBytes', async () => {
+    const exact = await chunkedServer([Buffer.alloc(1024, 1), Buffer.alloc(1024, 2)]);
+    expect((await (await streamed(`${exact.origin}/x`, 2048)).arrayBuffer()).byteLength).toBe(2048);
+    const over = await chunkedServer([Buffer.alloc(1024, 1), Buffer.alloc(1025, 2)]);
+    await expect((await streamed(`${over.origin}/x`, 2048)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+  });
+
+  it('never hands out a byte past maxBytes', async () => {
+    const server = await chunkedServer(Array.from({ length: 5 }, (_, i) => Buffer.alloc(600, i)));
+    const reader = (await streamed(`${server.origin}/x`, 1000)).body!.getReader();
+    let delivered = 0;
+    let error: unknown;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        delivered += value.byteLength;
+      }
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toEqual(TOO_LARGE);
+    expect(delivered).toBeLessThanOrEqual(1000);
+  });
+
+  it('counts decoded bytes of a compressed streamed body', async () => {
+    const decoded = Buffer.alloc(1024 * 1024, 0);
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' });
+      res.end(gzipSync(decoded));
+    });
+    await expect((await streamed(`${server.origin}/x`, 64 * 1024)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+    const whole = await (await streamed(`${server.origin}/x`, 2 * 1024 * 1024)).arrayBuffer();
+    expect(whole.byteLength).toBe(decoded.length);
+  });
+
+  it('fails before returning when content-length is over maxBytes', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '4096' });
+      res.end(Buffer.alloc(4096, 1));
+    });
+    await expect(streamed(`${server.origin}/x`, 1024)).rejects.toEqual(TOO_LARGE);
+  });
+
+  it('closes the connection of an endless streamed body at maxBytes', async () => {
+    let closed!: () => void;
+    const socketClosed = new Promise<void>((done) => {
+      closed = done;
+    });
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const timer = setInterval(() => res.write(Buffer.alloc(16 * 1024, 1)), 10);
+      res.on('close', () => {
+        clearInterval(timer);
+        closed();
+      });
+    });
+    await expect((await streamed(`${server.origin}/x`, 64 * 1024)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+    let timeout: NodeJS.Timeout | undefined;
+    const stillOpen = new Promise<string>((done) => {
+      timeout = setTimeout(() => done('still open'), 2_000);
+    });
+    expect(await Promise.race([socketClosed.then(() => 'closed'), stillOpen])).toBe('closed');
+    clearTimeout(timeout);
+  });
+
+  it('applies maxBytes to a BYOB reader', async () => {
+    const server = await chunkedServer([Buffer.alloc(2048, 1), Buffer.alloc(2048, 2)]);
+    const reader = (await streamed(`${server.origin}/x`, 1024)).body!.getReader({ mode: 'byob' });
+    let error: unknown;
+    try {
+      for (;;) {
+        const { done } = await reader.read(new Uint8Array(512));
+        if (done) break;
+      }
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toEqual(TOO_LARGE);
+  });
+
+  it('cuts a streamed error body to maxBytes when lower than 64 kB', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(Buffer.alloc(10 * 1024, 97));
+    });
+    const res = await streamed(`${server.origin}/err`, 1024);
+    expect(res.status).toBe(500);
+    const length = (await res.arrayBuffer()).byteLength;
+    expect(length).toBeGreaterThan(0);
+    expect(length).toBeLessThanOrEqual(1024);
+  });
+
+  it('treats maxBytes 0 as no body allowed', async () => {
+    const server = await startServer((req, res) => {
+      if (req.url === '/none') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(req.url === '/empty' ? '' : 'x');
+    });
+    expect((await (await streamed(`${server.origin}/empty`, 0)).arrayBuffer()).byteLength).toBe(0);
+    await expect((await streamed(`${server.origin}/one`, 0)).arrayBuffer()).rejects.toEqual(TOO_LARGE);
+    expect((await streamed(`${server.origin}/none`, 0)).body).toBeNull();
+    expect((await streamed(`${server.origin}/one`, 0, { method: 'HEAD' })).body).toBeNull();
+  });
+
+  it('keeps no cap for a NaN, infinite or missing maxBytes', async () => {
+    const big = 6 * 1024 * 1024;
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.alloc(big, 1));
+    });
+    for (const maxBytes of [Number.NaN, Number.POSITIVE_INFINITY, undefined]) {
+      const length = (await (await streamed(`${server.origin}/x`, maxBytes)).arrayBuffer()).byteLength;
+      expect(length, String(maxBytes)).toBe(big);
+    }
   });
 });
