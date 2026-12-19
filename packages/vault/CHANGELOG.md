@@ -1,5 +1,12 @@
 # @carnaby/vault
 
+## 0.2.1
+
+### Patch Changes
+
+- 636b67a: README only: the SDK example now sets the base URL and turns off credentials the SDK would otherwise read from the
+  environment, and `isSealedValue` is described as returning a plain `boolean`, not a type guard.
+
 ## 0.2.0
 
 ### Minor Changes
