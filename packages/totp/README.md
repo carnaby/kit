@@ -65,9 +65,14 @@ if (!ok) throw new Error('Invalid code');
 - A secret that is not base32 (ASCII letters in any case and the digits 2–7, then at most 6 `=` that fill the last block of 8), or has
   fewer than 16 bytes, an empty owner or one with a control character, a missing replay store, or a time outside the
   range from 0 to the largest `Date` (8.64e15 ms), is a `TypeError`, whatever the code. No error quotes a secret or a code.
-- `isValidTotpSecret(secret)` tells you beforehand whether the functions above accept a secret, by exactly their
-  rules: `true` or `false`, never a throw, for any value. Use it when you import or migrate stored secrets instead of
-  your own pattern. It returns a plain `boolean` and does not narrow the type: a string can be `false`.
+- `isValidTotpSecret(secret)` tells you beforehand whether `totpCode`, `verifyTotp`, `verifyTotpOnce` and `totpUri`
+  accept a secret, by exactly their rules: `true` or `false`, never a throw, for any value. Use it when you import or
+  migrate stored secrets instead of your own pattern. It returns a plain `boolean` and does not narrow the type: a
+  string can be `false`.
+  - Pass the plain secret, not the sealed column: a sealed value is always `false`.
+  - It does not normalise: a secret stored with spaces or dashes, as many apps display it, is `false`.
+  - In a migration, treat `false` as "set aside and look at it", not as "delete".
+  - Cap the length of input from outside yourself: a valid secret of many megabytes costs memory to decode.
 
 ### The replay store
 

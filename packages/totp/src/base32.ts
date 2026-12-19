@@ -76,8 +76,8 @@ export function decodeTotpSecret(secret: string): Buffer {
 }
 
 /**
- * True when `secret` is a TOTP secret the other functions accept, by the same rules as `decodeTotpSecret`; false for
- * anything else, never a throw. A plain `boolean`, not a type guard: a string can be false.
+ * True when `secret` is a TOTP secret that `totpCode`, `verifyTotp`, `verifyTotpOnce` and `totpUri` accept, by exactly
+ * their rules; false for anything else, never a throw. A plain `boolean`, not a type guard: a string can be false.
  */
 export function isValidTotpSecret(secret: unknown): boolean {
   try {
