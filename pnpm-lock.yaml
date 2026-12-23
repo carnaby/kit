@@ -24,6 +24,8 @@ importers:
         specifier: ^5.1.0
         version: 5.1.2(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4))
 
+  packages/rate-limit: {}
+
   packages/safe-fetch:
     dependencies:
       undici:
