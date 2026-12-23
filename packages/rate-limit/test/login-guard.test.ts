@@ -7,6 +7,7 @@ import {
   type LoginGuardOptions,
 } from '../src/index.ts';
 import { buildLoginGuard } from '../src/login-guard.ts';
+import { WindowStore } from '../src/store.ts';
 import { typeError } from './helpers.ts';
 
 type Allowed = Extract<LoginAttempt, { allowed: true }>;
@@ -86,6 +87,79 @@ describe('an attack on one account', () => {
   });
 });
 
+describe('an attacker with an account of their own', () => {
+  const MALLORY = 'mallory@example.com';
+
+  it.each([
+    ['six networks of one /48', (i: number) => `2001:db8:1:${i}::/64`],
+    ['six IPv4 addresses', (i: number) => `198.51.100.${i}`],
+  ])('does not keep the owner out by signing in from %s', async (_name, client) => {
+    await succeed(HOME, OWNER);
+    for (let i = 0; i < 6; i += 1) await succeed(client(i), MALLORY);
+    const attack = Array.from({ length: 12 }, (_, i) =>
+      guard.begin({ client: client(i % 6), account: MALLORY }),
+    );
+    // Two of them run; the rest has no seat, so the owner need not wait for any of them.
+    expect(await probe(HOME, OWNER)).toBe('allowed');
+    const results = await Promise.all(attack);
+    expect(results.filter((attempt) => attempt.allowed)).toHaveLength(2);
+    expect(results.filter((attempt) => !attempt.allowed && attempt.reason === 'busy')).toHaveLength(10);
+  });
+
+  it('strangers who guess at an account take no place from its owner', async () => {
+    await succeed(HOME, OWNER);
+    for (let i = 0; i < 3; i += 1) await allowed(`198.51.100.${i}`, OWNER);
+    expect(await probe(HOME, OWNER)).toBe('allowed');
+  });
+
+  it('one /48 of strangers holds at most four places', async () => {
+    const all = await Promise.all(
+      Array.from({ length: 4 }, (_, i) => guard.begin({ client: `2001:db8:1:${i}::/64`, account: `a${i}` })),
+    );
+    expect(all.every((attempt) => attempt.allowed)).toBe(true);
+    expect(await probe('2001:db8:1:9::/64', 'a9')).toBe('busy');
+    const other = guard.begin({ client: '2001:db8:2:9::/64', account: 'a9' });
+    for (const attempt of all) if (attempt.allowed) attempt.failed();
+    expect(await other).toMatchObject({ allowed: true });
+  });
+
+  it('may sign in 30 times in 15 minutes', async () => {
+    for (let i = 0; i < 30; i += 1) {
+      const attempt = await allowed(HOME, MALLORY);
+      if (i % 2 === 0) attempt.succeeded();
+      else attempt.passed();
+    }
+    expect(await guard.begin({ client: HOME, account: MALLORY })).toMatchObject({
+      allowed: false,
+      reason: 'client',
+      retryAfterSeconds: 900,
+    });
+    expect(await probe(HOME, OWNER)).toBe('allowed');
+    // The same account from elsewhere: knowing the password does not lock the owner out.
+    expect(await probe('203.0.113.9', MALLORY)).toBe('allowed');
+    t = QUARTER;
+    expect(await probe(HOME, MALLORY)).toBe('allowed');
+  });
+
+  it('may do so once per /48, not once per /64', async () => {
+    for (let i = 0; i < 30; i += 1) await succeed(`2001:db8:1:${i}::/64`, MALLORY);
+    expect(await probe('2001:db8:1:ffff::/64', MALLORY)).toBe('client');
+    expect(await probe('2001:db8:2:1::/64', MALLORY)).toBe('allowed');
+  });
+
+  it('failures and refusals do not use up the right steps', async () => {
+    for (let i = 0; i < 28; i += 1) await succeed(HOME, OWNER);
+    for (let i = 0; i < 3; i += 1) await fail(HOME, OWNER);
+    const running = [await allowed(HOME, OWNER), await allowed(HOME, OWNER)];
+    for (let i = 0; i < 5; i += 1) expect(await probe(HOME, OWNER)).toBe('client');
+    for (const attempt of running) attempt.succeeded();
+    expect(await probe('203.0.113.9', OWNER)).toBe('allowed');
+    expect(await guard.begin({ client: HOME, account: OWNER })).toMatchObject({ reason: 'client' });
+    t = QUARTER;
+    expect(await probe(HOME, OWNER)).toBe('allowed');
+  });
+});
+
 describe('the client limit', () => {
   it('holds over all accounts, known or not', async () => {
     await succeed(HOME, OWNER);
@@ -112,6 +186,38 @@ describe('the client limit', () => {
     for (let i = 0; i < 20; i += 1) await fail(from(`2001:db8:1:${i}::1`), `user${i}`);
     expect(await probe(from('2001:db8:1:ffff::1'), 'user99')).toBe('client');
     expect(await probe(from('2001:db8:2::1'), 'user99')).toBe('allowed');
+  });
+
+  it('does not stop a known client for what the rest of its /48 does', async () => {
+    await succeed('2001:db8:1:1::/64', OWNER);
+    for (let i = 0; i < 20; i += 1) await fail(`2001:db8:1:${100 + i}::/64`, `user${i}`);
+    expect(await probe('2001:db8:1:2::/64', OWNER)).toBe('client');
+    expect(await probe('2001:db8:1:1::/64', OWNER)).toBe('allowed');
+    // Its own limit holds, and only for the account it is known for.
+    expect(await probe('2001:db8:1:1::/64', 'user99')).toBe('client');
+    for (let i = 0; i < 5; i += 1) await fail('2001:db8:1:1::/64', OWNER);
+    expect(await probe('2001:db8:1:1::/64', OWNER)).toBe('client');
+  });
+
+  it('gives a right attempt back to the /48 too', async () => {
+    for (let i = 0; i < 25; i += 1) await succeed(`2001:db8:1:${i}::/64`, `user${i}`);
+    expect(await probe('2001:db8:1:ffff::/64', 'user99')).toBe('allowed');
+  });
+
+  it('counts a raw address like its key', async () => {
+    for (let i = 0; i < 5; i += 1) await fail(`2001:db8:1:2::${i + 1}`, `user${i}`);
+    expect(await probe('2001:db8:1:2::/64', 'user9')).toBe('client');
+    expect(await probe('2001:DB8:1:2:ffff::9', 'user9')).toBe('client');
+    for (let i = 0; i < 15; i += 1) await fail(`2001:db8:1:${100 + i}::1`, `user${i}`);
+    expect(await probe('2001:db8:1:ffff::1', 'user9')).toBe('client');
+    for (let i = 0; i < 5; i += 1) await fail(`::ffff:${HOME}`, `user${i}`);
+    expect(await probe(HOME, 'user9')).toBe('client');
+  });
+
+  it('is the reason when the account refuses for as long', async () => {
+    for (let i = 0; i < 5; i += 1) await fail(HOME, OWNER);
+    for (let i = 0; i < 15; i += 1) await fail(`198.51.100.${i}`, OWNER);
+    expect(await probe(HOME, OWNER)).toBe('client');
   });
 
   it('does not put IPv4 clients or unknown ones together', async () => {
@@ -158,7 +264,7 @@ describe('what counts', () => {
   });
 
   it('passed() counts nothing and remembers nothing', async () => {
-    for (let i = 0; i < 30; i += 1) (await allowed(HOME, OWNER)).passed();
+    for (let i = 0; i < 10; i += 1) (await allowed(HOME, OWNER)).passed();
     for (let i = 0; i < 20; i += 1) await fail(`198.51.100.${i}`, OWNER);
     expect(await probe(HOME, OWNER)).toBe('account');
   });
@@ -286,6 +392,42 @@ describe('the account', () => {
     expect(await probe('203.0.113.9', 'owner2@example.com')).toBe('allowed');
   });
 
+  it('does not cost more for a text made to be slow', async () => {
+    const normalize = vi.spyOn(String.prototype, 'normalize');
+    try {
+      // Marks in the wrong order: putting them in order takes the square of their number.
+      const slow = `a${String.fromCharCode(0x0f73, 0x0f75, 0x0f81).repeat(3_000)}`;
+      expect(await probe(HOME, slow)).toBe('allowed');
+      guard.resetAccount({ account: slow });
+      expect(normalize.mock.contexts.filter((text) => String(text).length > 512)).toEqual([]);
+      await probe(HOME, 'a'.repeat(512));
+      expect(normalize).toHaveBeenCalledTimes(1);
+    } finally {
+      normalize.mockRestore();
+    }
+  });
+
+  it('is one for all texts over 512 characters, spaces around it aside', async () => {
+    for (let i = 0; i < 20; i += 1) await fail(`198.51.100.${i}`, `${i}${'x'.repeat(512)}`);
+    expect(await probe('203.0.113.9', 'y'.repeat(100_000))).toBe('account');
+    expect(await probe('203.0.113.9', 'y'.repeat(512))).toBe('allowed');
+    expect(await probe('203.0.113.9', '')).toBe('allowed');
+    guard.resetAccount({ account: 'z'.repeat(513) });
+    expect(await probe('203.0.113.9', 'y'.repeat(513))).toBe('allowed');
+  });
+
+  it('is stored as a hash, like the client', async () => {
+    const check = vi.spyOn(WindowStore.prototype, 'check');
+    try {
+      await probe('2001:db8:1:2::/64', OWNER);
+      await probe(HOME, 'x'.repeat(300));
+      expect(check.mock.calls.length).toBeGreaterThanOrEqual(7);
+      for (const [key] of check.mock.calls) expect(key).toMatch(/^[\w-]{43}$/);
+    } finally {
+      check.mockRestore();
+    }
+  });
+
   it('may be any text', async () => {
     for (const account of [
       '',
@@ -319,6 +461,24 @@ describe('resetAccount', () => {
     guard.resetAccount({ account: OWNER, client: HOME });
     for (let i = 0; i < 20; i += 1) await fail(`198.51.100.${i}`, OWNER);
     expect(await probe(HOME, OWNER)).toBe('allowed');
+  });
+
+  it('changes nothing when the clock is broken', async () => {
+    let time = 0;
+    const own = createLoginGuard({ now: () => time });
+    (await allowed(HOME, OWNER, own)).succeeded();
+    for (let i = 0; i < 20; i += 1) await fail(`198.51.100.${i}`, OWNER, own);
+    time = Number.NaN;
+    expect(() => own.resetAccount({ account: OWNER, client: HOME })).toThrow(typeError('Login guard: '));
+    time = 0;
+    expect(await probe(HOME, OWNER, own)).toBe('allowed');
+    expect(await probe('203.0.113.9', OWNER, own)).toBe('account');
+  });
+
+  it('knows a raw address by its key', async () => {
+    guard.resetAccount({ account: OWNER, client: '2001:db8:1:2::1' });
+    for (let i = 0; i < 20; i += 1) await fail(`198.51.100.${i}`, OWNER);
+    expect(await probe('2001:db8:1:2::/64', OWNER)).toBe('allowed');
   });
 
   it('leaves the client limit alone', async () => {

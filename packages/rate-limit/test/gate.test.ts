@@ -7,9 +7,9 @@ import { Gate, type Slot } from '../src/gate.ts';
 const nothing = () => {};
 
 /** Follows one `enter`: `slot` is undefined while it waits and null when it was refused. */
-function enter(gate: Gate, client: string, known = false, onExpire: () => void = nothing) {
+function enter(gate: Gate, client: string, known = false, onExpire: () => void = nothing, account = client) {
   const attempt: { slot: Slot | null | undefined } = { slot: undefined };
-  void gate.enter(client, known, onExpire).then((slot) => {
+  void gate.enter({ client, account, network: null, known }, onExpire).then((slot) => {
     attempt.slot = slot;
   });
   return attempt;
@@ -54,6 +54,28 @@ describe('Gate', () => {
     const again = enter(gate, 'a');
     await settled();
     expect(again.slot).toBeUndefined();
+  });
+
+  it('gives a known client two places too, whatever the account', async () => {
+    const gate = new Gate(1);
+    const all = ['x', 'y', 'z'].map((account) => enter(gate, 'a', true, nothing, account));
+    await settled();
+    expect(all.map(({ slot }) => slot && 'runs')).toEqual(['runs', undefined, null]);
+  });
+
+  it('gives the known clients of one account two places together, and frees them', async () => {
+    const gate = new Gate(1);
+    const all = ['a', 'b', 'c'].map((client) => enter(gate, client, true, nothing, 'x'));
+    await settled();
+    expect(all.map(({ slot }) => slot && 'runs')).toEqual(['runs', undefined, null]);
+    all[0]?.slot?.release();
+    const next = enter(gate, 'c', true, nothing, 'x');
+    await settled();
+    expect(all[1]?.slot).toBeTruthy();
+    expect(next.slot).toBeUndefined();
+    all[1]?.slot?.release();
+    await settled();
+    expect(next.slot).toBeTruthy();
   });
 
   it('refuses the 17th waiting attempt', async () => {
@@ -130,8 +152,9 @@ it('does not keep the process alive', async () => {
   const gate = pathToFileURL(fileURLToPath(new URL('../src/gate.ts', import.meta.url))).href;
   const script = `const { Gate } = await import(${JSON.stringify(gate)});
     const gate = new Gate(1);
-    await gate.enter('a', false, () => {});
-    void gate.enter('b', false, () => {});
+    const who = (client) => ({ client, account: client, network: null, known: false });
+    await gate.enter(who('a'), () => {});
+    void gate.enter(who('b'), () => {});
     console.log('held');`;
   const args = ['--no-warnings', '--input-type=module', '-e', script];
   const { stdout } = await promisify(execFile)(process.execPath, args, { timeout: 8_000 });

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLimiter, type LimiterOptions } from '../src/index.ts';
+import { WindowStore } from '../src/store.ts';
 import { seeded, typeError } from './helpers.ts';
 
 let t = 0;
@@ -109,6 +110,16 @@ describe('createLimiter', () => {
     const limiter = createLimiter({ windows: [{ max: 7, seconds: 10 }], now });
     const results = await Promise.all(Array.from({ length: 50 }, async () => limiter.hit('k').allowed));
     expect(results.filter(Boolean)).toHaveLength(7);
+  });
+
+  it('stores a hash, not the key', () => {
+    const check = vi.spyOn(WindowStore.prototype, 'check');
+    try {
+      createLimiter({ windows: [{ max: 1, seconds: 10 }], now }).hit('198.51.100.9');
+      expect(check).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^[\w-]{43}$/), 0);
+    } finally {
+      check.mockRestore();
+    }
   });
 
   it('takes a very long key like any other', () => {
