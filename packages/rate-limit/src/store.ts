@@ -1,4 +1,5 @@
 import { hash } from 'node:crypto';
+import { Heap, HeapNode } from './heap.ts';
 import { Link, List } from './list.ts';
 
 export interface StoreWindow {
@@ -26,19 +27,20 @@ class StoreRecord {
   readonly key: string;
   /** The hits of the longest window, oldest first; never more than that window's `max`. */
   readonly times: number[] = [];
-  /** The place by last hit. */
-  readonly recency = new Link<StoreRecord>(this);
-  /** The place in `counted` or `held`. */
+  /** The place in `counted`, while the record does not refuse. */
   readonly group = new Link<StoreRecord>(this);
+  /** The place in `held`, while it does. */
+  readonly hold = new HeapNode<StoreRecord>(this);
+  /** The place in `expiry`. */
+  readonly expiry = new HeapNode<StoreRecord>(this);
 
   constructor(key: string) {
     this.key = key;
   }
-
-  get last(): number {
-    return this.times.at(-1) as number;
-  }
 }
+
+/** How many records of each kind one call brings up to date. A call adds one hit, so more than one catches up. */
+const TIDY = 4;
 
 /**
  * Counts hits per key in exact sliding windows, for at most `maxKeys` keys at a time.
@@ -54,12 +56,12 @@ export class WindowStore {
   readonly #longest: number;
   readonly #maxKeys: number;
   readonly #records = new Map<string, StoreRecord>();
-  /** Every record, by its last hit. */
-  readonly #recency = new List<StoreRecord>();
   /** Records that do not refuse, by their number of hits. */
   readonly #counted: List<StoreRecord>[];
-  /** Records that refuse, by the longest window that refuses, for `ms` after their last hit. */
-  readonly #held: List<StoreRecord>[];
+  /** Records that refuse, by the time they stop. */
+  readonly #held = new Heap<StoreRecord>();
+  /** Every record, by the time its oldest hit runs out. */
+  readonly #expiry = new Heap<StoreRecord>();
   #now = 0;
   /** How many records the calls so far have touched; the tests hold the work per call to a limit with it. */
   visited = 0;
@@ -70,11 +72,15 @@ export class WindowStore {
     this.#maxKeys = maxKeys;
     const most = Math.max(...windows.map(({ max }) => max));
     this.#counted = Array.from({ length: most + 1 }, () => new List<StoreRecord>());
-    this.#held = windows.map(() => new List<StoreRecord>());
   }
 
   get size(): number {
     return this.#records.size;
+  }
+
+  /** Whether `key` is remembered. */
+  has(key: string): boolean {
+    return this.#records.has(key);
   }
 
   /** Whether `key` is refused now. Counts nothing. */
@@ -82,16 +88,10 @@ export class WindowStore {
     this.#now = now;
     this.#tidy();
     const record = this.#records.get(key);
-    if (record) {
-      this.#place(record);
-      return this.#refusal(record);
-    }
+    if (record) return this.#refusal(record);
     if (this.#records.size < this.#maxKeys || this.#fewestHits()) return null;
-    let waitMs = Number.POSITIVE_INFINITY;
-    this.#held.forEach(({ head }, i) => {
-      if (head) waitMs = Math.min(waitMs, head.item.last + this.#ms(i) - now);
-    });
-    return { waitMs: Math.max(1, waitMs), window: null };
+    // Every record refuses, and those that were about to stop did so in `#tidy`.
+    return { waitMs: (this.#held.first as HeapNode<StoreRecord>).at - now, window: null };
   }
 
   /** Counts one hit. Call it only right after `check` returned null for the same key and time. */
@@ -105,7 +105,6 @@ export class WindowStore {
       this.#records.set(key, record);
     }
     record.times.push(now);
-    this.#recency.append(record.recency);
     this.#place(record);
     return { undo: this.#undo(record, now) };
   }
@@ -113,10 +112,6 @@ export class WindowStore {
   delete(key: string): void {
     const record = this.#records.get(key);
     if (record) this.#drop(record);
-  }
-
-  #ms(window: number): number {
-    return (this.#windows[window] as StoreWindow).ms;
   }
 
   #undo(record: StoreRecord, at: number): () => void {
@@ -143,41 +138,45 @@ export class WindowStore {
     return refusal;
   }
 
-  /** Forgets the hits that left the longest window and puts the record in the list it belongs to now. */
+  /** Forgets the hits that left the longest window and puts the record where it belongs now. */
   #place(record: StoreRecord): void {
     this.visited += 1;
     const { times } = record;
     let expired = 0;
     while (expired < times.length && (times[expired] as number) + this.#longest <= this.#now) expired += 1;
     if (expired > 0) times.splice(0, expired);
-    if (times.length === 0) {
+    const [oldest] = times;
+    if (oldest === undefined) {
       this.#drop(record);
       return;
     }
-    let hold: number | null = null;
-    this.#windows.forEach(({ max, ms }, window) => {
-      const freed = times[times.length - max];
-      if (freed !== undefined && freed + ms > this.#now && (hold === null || ms > this.#ms(hold)))
-        hold = window;
-    });
-    (hold === null ? this.#counted[times.length] : this.#held[hold])?.append(record.group);
+    this.#expiry.set(record.expiry, oldest + this.#longest);
+    const refusal = this.#refusal(record);
+    if (refusal) {
+      record.group.remove();
+      this.#held.set(record.hold, this.#now + refusal.waitMs);
+    } else {
+      this.#held.remove(record.hold);
+      this.#counted[times.length]?.append(record.group);
+    }
   }
 
   #drop(record: StoreRecord): void {
     this.visited += 1;
-    record.recency.remove();
     record.group.remove();
+    this.#held.remove(record.hold);
+    this.#expiry.remove(record.expiry);
     this.#records.delete(record.key);
   }
 
-  /** Drops records that are empty by now and releases those that no longer refuse, two from each list at most. */
+  /** Brings the records up to date whose hits ran out or that stopped refusing, a few at a time. */
   #tidy(): void {
-    for (let i = 0; i < 2; i += 1) {
-      const oldest = this.#recency.head?.item;
-      if (oldest && oldest.last + this.#longest <= this.#now) this.#drop(oldest);
-      this.#held.forEach(({ head }, window) => {
-        if (head && head.item.last + this.#ms(window) <= this.#now) this.#place(head.item);
-      });
+    for (const heap of [this.#expiry, this.#held]) {
+      for (let i = 0; i < TIDY; i += 1) {
+        const { first } = heap;
+        if (!first || first.at > this.#now) break;
+        this.#place(first.item);
+      }
     }
   }
 

@@ -119,6 +119,124 @@ describe('a full store', () => {
     expect(count(10, () => hit(store, 'live', 900_002))).toBe(4);
   });
 
+  it('takes a new key as soon as one record stops refusing, not a window after its last hit', () => {
+    const store = new WindowStore(FIVE, 100);
+    for (let i = 0; i < 100; i += 1) {
+      count(4, () => hit(store, `k${i}`, 0));
+      store.add(`k${i}`, 800_000 + i);
+    }
+    expect(store.check('new', 899_999)).toEqual({ waitMs: 1, window: null });
+    expect(hit(store, 'new', 900_000)).toBe(true);
+  });
+
+  it('says when the first record stops refusing', () => {
+    const windows = [
+      { max: 2, ms: 1_000 },
+      { max: 3, ms: 60_000 },
+    ];
+    const store = new WindowStore(windows, 100);
+    // The long window holds 99 of them, the short one holds "short".
+    for (let i = 0; i < 99; i += 1) for (const at of [0, 2_000, 4_000]) store.add(`k${i}`, at);
+    store.add('short', 4_100);
+    store.add('short', 4_300);
+    expect(store.check('new', 4_500)).toEqual({ waitMs: 600, window: null });
+    expect(hit(store, 'new', 5_100)).toBe(true);
+  });
+
+  it('is not kept full by asking about a key that is refused', () => {
+    const windows = [
+      { max: 1, ms: 60_000 },
+      { max: 5, ms: 3_600_000 },
+    ];
+    const store = new WindowStore(windows, 100);
+    count(100, (i) => hit(store, `k${i}`, i * 10));
+    for (let i = 0; i < 10; i += 1) expect(store.check('k0', 1_000 + i)).toMatchObject({ window: 0 });
+    expect(hit(store, 'new', 60_000)).toBe(true);
+  });
+
+  it('drops a record that a returned hit left empty before a live one', () => {
+    const store = new WindowStore(FIVE, 100);
+    hit(store, 'empty', 0);
+    for (let i = 0; i < 99; i += 1) hit(store, `live ${i}`, 100);
+    store.add('empty', 500).undo();
+    hit(store, 'new', 900_000);
+    for (let i = 0; i < 99; i += 1) expect(count(10, () => hit(store, `live ${i}`, 900_001))).toBe(4);
+  });
+
+  it('compares the hits that still count, not the ones that ran out', () => {
+    const store = new WindowStore(FIVE, 100);
+    count(3, () => hit(store, 'stale', 0));
+    for (let i = 0; i < 99; i += 1) count(2, () => hit(store, `live ${i}`, 500_000));
+    hit(store, 'stale', 899_999);
+    hit(store, 'new', 900_001);
+    // "stale" had one hit left, the others two.
+    expect(count(10, () => hit(store, 'live 0', 900_002))).toBe(3);
+  });
+
+  it('forgets like a naive model', () => {
+    const random = seeded(11);
+    const windows = [
+      { max: 2, ms: 150 },
+      { max: 4, ms: 500 },
+    ];
+    const store = new WindowStore(windows, 10);
+    const model = new Map<string, { at: number; hit: Hit }[]>();
+    const freeAt = (times: number[]) =>
+      Math.max(
+        0,
+        ...windows.map(({ max, ms }) => (times.length < max ? 0 : (times.at(-max) as number) + ms)),
+      );
+    let forgotten = 0;
+    let full = 0;
+    let now = 0;
+    for (let i = 0; i < 40_000; i += 1) {
+      now += random(5);
+      for (const [key, hits] of model) {
+        const live = hits.filter(({ at }) => at + 500 > now);
+        if (live.length > 0) model.set(key, live);
+        else model.delete(key);
+      }
+      const key = `k${random(random(2) === 0 ? 14 : 40)}`;
+      const hits = model.get(key) ?? [];
+      if (random(8) === 0) {
+        const [undone] = hits.splice(random(hits.length || 1), 1);
+        undone?.hit.undo();
+        if (hits.length === 0) model.delete(key);
+        continue;
+      }
+      const frees = [...model.values()].map((all) => freeAt(all.map(({ at }) => at)));
+      const own = freeAt(hits.map(({ at }) => at));
+      const refusal = store.check(key, now);
+      if (own > now) {
+        expect(refusal, `step ${i}`).toMatchObject({ waitMs: own - now });
+        continue;
+      }
+      if (hits.length === 0 && model.size === 10 && Math.min(...frees) > now) {
+        full += 1;
+        expect(refusal, `step ${i}`).toEqual({ waitMs: Math.min(...frees) - now, window: null });
+        continue;
+      }
+      expect(refusal, `step ${i}`).toBeNull();
+      const evicts = hits.length === 0 && model.size === 10;
+      const hit = store.add(key, now);
+      if (evicts) {
+        forgotten += 1;
+        // Which one went shows by its hits: a forgotten key cannot give one back, so ask the store itself.
+        const gone = [...model.keys()].filter((known) => !store.has(known));
+        expect(gone, `step ${i}`).toHaveLength(1);
+        const candidates = [...model.values()].filter((all) => freeAt(all.map(({ at }) => at)) <= now);
+        const fewest = Math.min(...candidates.map(({ length }) => length));
+        const lost = model.get(gone[0] as string) ?? [];
+        expect(lost.length, `step ${i}`).toBe(fewest);
+        expect(freeAt(lost.map(({ at }) => at)), `step ${i}`).toBeLessThanOrEqual(now);
+        model.delete(gone[0] as string);
+      }
+      model.set(key, [...hits, { at: now, hit }]);
+    }
+    expect(forgotten).toBeGreaterThan(500);
+    expect(full).toBeGreaterThan(50);
+  });
+
   it('frees the memory of old keys while others are used', () => {
     const store = new WindowStore(FIVE, 100);
     count(100, (i) => hit(store, `old ${i}`, 0));
@@ -170,29 +288,29 @@ describe('the work of one call is bounded', () => {
 
   it('when every record refuses', () => {
     const store = filled(2);
-    expect(worst(store, 5_000, (i) => hit(store, `new ${i}`, 1))).toBeLessThanOrEqual(16);
+    expect(worst(store, 5_000, (i) => hit(store, `new ${i}`, 1))).toBeLessThanOrEqual(18);
   });
 
   it('when every refusal ends at once', () => {
     const store = filled(2);
-    expect(worst(store, 5_000, (i) => hit(store, `new ${i}`, 60_000))).toBeLessThanOrEqual(16);
+    expect(worst(store, 5_000, (i) => hit(store, `new ${i}`, 60_000))).toBeLessThanOrEqual(18);
   });
 
   it('when every record is empty at once', () => {
     const store = filled(2);
-    expect(worst(store, 5_000, (i) => hit(store, `new ${i}`, 3_600_000))).toBeLessThanOrEqual(16);
+    expect(worst(store, 5_000, (i) => hit(store, `new ${i}`, 3_600_000))).toBeLessThanOrEqual(18);
   });
 
   it('when new keys keep coming', () => {
     const store = filled(1);
-    expect(worst(store, 50_000, (i) => hit(store, `new ${i}`, 1 + i))).toBeLessThanOrEqual(16);
+    expect(worst(store, 50_000, (i) => hit(store, `new ${i}`, 1 + i))).toBeLessThanOrEqual(18);
   });
 
   it('when hits are given back in any order', () => {
     const random = seeded(9);
     const store = new WindowStore(windows, KEYS);
     const hits = Array.from({ length: KEYS }, (_, i) => store.add(`k${i}`, i));
-    expect(worst(store, KEYS, () => hits.splice(random(hits.length), 1)[0]?.undo())).toBeLessThanOrEqual(16);
+    expect(worst(store, KEYS, () => hits.splice(random(hits.length), 1)[0]?.undo())).toBeLessThanOrEqual(18);
     expect(store.size).toBe(0);
   });
 });
