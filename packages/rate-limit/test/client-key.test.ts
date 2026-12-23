@@ -136,6 +136,12 @@ it('reads only headers that are there, whatever the name', () => {
   }
 });
 
+it('does not read a header that the object only inherits', () => {
+  const clientKey = createClientKey({ proxy: { trusted: [PROXY], clientIpHeader: 'x-real-ip' } });
+  const headers = Object.create({ 'x-real-ip': '198.51.100.9' }) as Record<string, string>;
+  expect(clientKey({ remoteAddress: PROXY, headers })).toBe(PROXY);
+});
+
 it('takes lists that cannot be changed', () => {
   const settings = { proxy: { trusted: [PROXY] } } as const;
   expect(forwarded(settings, PROXY, '198.51.100.9')).toBe('198.51.100.9');

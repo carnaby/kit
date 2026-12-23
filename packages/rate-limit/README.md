@@ -40,12 +40,16 @@ const client = clientKey({ remoteAddress: req.socket.remoteAddress, headers: req
 
 - **`trusted`** takes addresses and CIDR ranges. The headers are read only when the connection comes from one of them.
   `X-Forwarded-For` is read from the right, and the first address that is not trusted is the client. **List the exact
-  addresses of your proxies.** If you trust a whole private range, clients inside it cannot be told apart and share
-  one key.
+  addresses of your proxies.** Whoever connects from a trusted range is believed: a client inside it (on your LAN, in
+  another container) can name any address as its own, so it has as many keys as it likes and can use up the limit of
+  somebody else.
 - **`hops`** takes that entry of `X-Forwarded-For`, counted from the right: 1 behind a single proxy. **It is safe only
   if nobody can reach the application past the proxy**, because it cannot check who sent the header.
-- When the address cannot be told (no header, nonsense in it, a unix socket), clients share one key. If one client's
-  limit stops everybody, look at this setting first.
+- When the address cannot be told, clients share one key: the proxy's address, or `'unknown'` when there is no usable
+  address at all (a unix socket, a missing entry with `hops`). If one client's limit stops everybody, look at this
+  setting first.
+- Make the key **before the first `await`** of a handler. Node forgets `remoteAddress` when the client disconnects, and
+  the key would be `'unknown'`.
 - `ipv6Prefix` is 64. You can widen the network down to 48 for a limit on something that stays, such as new accounts.
 - Pass Node's `req.headers` (lower-case names) or Fetch `Headers`. Nothing in a request makes the function throw.
 
@@ -76,6 +80,10 @@ if (!decision.allowed) {
   is forgotten. A key that is being refused never is; if all of them are, new keys are refused with `window: null`.
 - **Limit the client before you limit a text the client sent**, such as an e-mail address. Otherwise one client can
   fill the memory with made-up texts.
+- **What it takes to fill the memory:** `maxKeys` times the smallest `max`, within that window. With 5 hits in 15 minutes
+  and 10000 keys that is 50000 requests, about 60 a second, and new clients are then refused. One IPv6 /48, which a
+  single customer can have, holds 65536 client keys. For a strict limit per client use `ipv6Prefix: 48`, or put a
+  second limiter with such a key in front, and raise `maxKeys`.
 
 ## Signing in
 
@@ -84,6 +92,7 @@ import { createLoginGuard } from '@carnaby/rate-limit';
 
 const login = createLoginGuard();
 
+if (typeof email !== 'string' || typeof password !== 'string') return badRequest();
 using attempt = await login.begin({ client, account: email });
 if (!attempt.allowed) return tooManyRequests(attempt.retryAfterSeconds);
 
@@ -99,23 +108,43 @@ attempt.succeeded();
 Report one outcome; the first one counts. `using` makes an exception a failure and frees the place in the queue. Where
 you cannot use it, call `attempt.failed()` in a `finally`.
 
-| Limit                                 | In 15 minutes | In 24 hours |
-| ------------------------------------- | ------------- | ----------- |
-| Failures of one client, any account   | 5             | 20          |
-| Failures of one IPv6 /48, any account | 20            | 80          |
-| Failures on one account, any client   | 20            | 100         |
+| Limit                                            | In 15 minutes | In 24 hours |
+| ------------------------------------------------ | ------------- | ----------- |
+| Failures of one client, any account              | 5             | 20          |
+| Failures of one IPv6 /48, any account            | 20            | 80          |
+| Failures on one account, any client              | 20            | 100         |
+| Right steps for one account from one IPv4 or /48 | 30            | no limit    |
 
-- `client: { per15Minutes, perDay }` and `account: { ... }` can lower these numbers, never raise them.
-- **Known clients.** `succeeded()` remembers the client for that account for 30 days. From there the account limit does
-  not apply, so an attack from elsewhere does not lock the owner out. The client limit always applies.
+- `client: { per15Minutes, perDay }` and `account: { ... }` can lower these numbers, never raise them. The limit of the
+  /48 follows `client`; the last one is fixed.
+- **Known clients.** `succeeded()` remembers the client for that account for 30 days. From there the limits of the account
+  and of the /48 do not apply, so neither an attack from elsewhere nor a neighbour locks the owner out. The limit of the
+  client itself always applies.
 - **A success gives back only its own attempt.** Earlier failures stay, or an attacker could clear them by signing in
   to an account of their own.
-- **The queue.** 4 checks run at a time (`maxConcurrent`), 2 per client; 16 more wait for up to 10 seconds, and known
-  clients go first. Beyond that `reason` is `'busy'`. A check without an outcome after 60 seconds is a failure.
+- **Right steps are limited too**, or somebody with one account could keep the queue full by signing in to it over and
+  over. A sign-in with a second factor is two steps, so 15 of those fit into 15 minutes. A monitor or a test that signs
+  in more often should keep its session.
+- **The queue.** 4 checks run at a time (`maxConcurrent`); 16 more wait for up to 10 seconds, with 8 seats of their own
+  for known clients, who go first. One client has at most 2 places, running or waiting; so do all known clients of one
+  account together, and the strangers of one IPv6 /48 have 4. A check without an outcome after 60 seconds is a failure.
+- **`client`** is a key from `createClientKey`. A raw address works like its key.
 - **`account`** is what the user typed, or an id. Case, surrounding spaces and full-width letters make no difference.
-  Look the account up by the same text, limit the size of the request body, and check that it is a string.
-- **Tell the user the same thing every time.** `reason` is for your log. Check a dummy hash when the account does not
-  exist, or the time of the answer tells which accounts do.
+  Texts over 512 characters all count as one account. Check that it is a string, and limit the size of the request body.
+- **One account, one text.** If your lookup finds an account by more than one text (a user name and an e-mail, or a
+  database that ignores accents), each of them gets a limit of its own. Find the account first and pass its id or its
+  stored name, and what the user typed only when there is none. The price: after 20 failures, two spellings refused
+  together tell that the account exists.
+
+| `reason`    | What refused                                                                                                                    |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `'client'`  | Failures of the client or of its /48, or too many right steps.                                                                  |
+| `'account'` | Failures on the account from clients it does not know.                                                                          |
+| `'busy'`    | The queue. The attempt was not counted.                                                                                         |
+| `'full'`    | Every one of the 50000 records is refusing, so nobody new can be counted. A known client that is not among them is refused too. |
+
+**Tell the user the same thing every time.** `reason` is for your log. Check a dummy hash when the account does not
+exist, or the time of the answer tells which accounts do.
 
 ### A second factor
 
@@ -144,8 +173,9 @@ second.succeeded();
 login.resetAccount({ account: user.email, client });
 ```
 
-Call it only after the owner proved who they are and the new password is stored. It forgets the known clients and the
-failures of the account, and `client`, where the owner is now, becomes known. The client limit stays, so sign the user
+Call it after **every** change of the password, from the settings as well as after a reset, or whoever signed in with the
+old one stays known for 30 days. Call it only after the owner proved who they are and the new password is stored. It
+forgets the known clients and the failures of the account, and `client`, where the owner is now, becomes known. The client limit stays, so sign the user
 in right away instead of sending them back to the form.
 
 ## Frameworks
@@ -194,7 +224,7 @@ import { createClientKey, createLoginGuard, type LoginGuard } from '@carnaby/rat
 
 export const clientKey = createClientKey({ proxy: { hops: 1 } });
 
-// Next.js may load this file more than once in a process; all copies must count together.
+// Next.js may load this file more than once in a process; all copies must count together. Do the same with a limiter.
 const shared = globalThis as { loginGuard?: LoginGuard };
 export const login = (shared.loginGuard ??= createLoginGuard());
 ```
@@ -202,19 +232,22 @@ export const login = (shared.loginGuard ??= createLoginGuard());
 ```ts
 // app/api/login/route.ts
 export async function POST(request: Request) {
-  const { email, password } = await request.json();
   const client = clientKey({ headers: request.headers });
-  using attempt = await login.begin({ client, account: String(email) });
+  const { email, password } = (await request.json().catch(() => null)) ?? {};
+  if (typeof email !== 'string' || typeof password !== 'string') return new Response(null, { status: 400 });
+  using attempt = await login.begin({ client, account: email });
   // ... as above
 }
 ```
+
+A route handler reads a body of any size; limit it in the proxy.
 
 ### Better Auth
 
 A code must be limited before it is made: a new code replaces the last one and resets its attempts.
 
 ```ts
-import { createAuthMiddleware } from 'better-auth/api';
+import { APIError, createAuthMiddleware } from 'better-auth/api';
 
 const clientKey = createClientKey({ proxy: { hops: 1 } });
 
@@ -223,9 +256,12 @@ betterAuth({
     before: createAuthMiddleware(async (ctx) => {
       if (ctx.path !== '/email-otp/send-verification-otp') return;
       const client = clientKey({ headers: ctx.headers ?? {} });
-      const email = String(ctx.body?.email).trim().toLowerCase();
+      const email: unknown = ctx.body?.email;
+      if (typeof email !== 'string') throw new APIError('BAD_REQUEST');
       // The same answer as for a code that was sent, so nobody learns which addresses have an account.
-      if (!perClient.hit(client).allowed || !codes.hit(email).allowed) return ctx.json({ success: true });
+      if (!perClient.hit(client).allowed || !codes.hit(email.trim().toLowerCase()).allowed) {
+        return ctx.json({ success: true });
+      }
     }),
   },
 });
@@ -235,8 +271,8 @@ betterAuth({
 
 Keys are stored as hashes, so their length does not matter and addresses do not end up in a memory dump. Measured on
 Node 24: a limiter with 10000 keys takes about 5 MB with 5 hits per key and 100 MB with 1000. A login guard starts
-empty and takes about 85 MB after an attack that fills its memory (50000 clients, networks and accounts each) with one
-failure per key; it cannot remember more keys than that.
+empty and takes about 120 MB after an attack that fills its memory (50000 clients, networks and accounts each) with one
+failure per key. The most it can take, with every limit used up on every key, is about 240 MB.
 
 ## Errors
 
