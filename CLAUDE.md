@@ -13,8 +13,8 @@ and `@carnaby/vault` (encrypted secrets bound to their target).
   The private files in `docs/` may be in Slovak.
 - **CI only on GitHub-hosted runners** (`ubuntu-latest`), never self-hosted: a pull request from someone else's fork
   would run their code on our own machine.
-- **Security code:** every change comes with a test that fails without it. Review by the most capable model before a
-  release.
+- **Security code:** every change comes with a test that fails without it. Before a release, two independent reviews
+  by different models with the same prompt; only the author may reduce this to one for a small additive change.
 - Releasing a package, creating the GitHub repo, changing its visibility and publishing to npm only with the author's
   consent.
 
