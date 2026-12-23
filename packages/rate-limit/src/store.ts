@@ -1,4 +1,5 @@
 import { hash } from 'node:crypto';
+import { Link, List } from './list.ts';
 
 export interface StoreWindow {
   readonly max: number;
@@ -21,55 +22,14 @@ export function digest(text: string): string {
   return hash('sha256', text, 'base64url');
 }
 
-/** A place in one list. */
-class Link {
-  readonly record: StoreRecord;
-  prev: Link | null = null;
-  next: Link | null = null;
-  list: List | null = null;
-
-  constructor(record: StoreRecord) {
-    this.record = record;
-  }
-
-  remove(): void {
-    if (!this.list) return;
-    if (this.prev) this.prev.next = this.next;
-    else this.list.head = this.next;
-    if (this.next) this.next.prev = this.prev;
-    else this.list.tail = this.prev;
-    this.prev = null;
-    this.next = null;
-    this.list = null;
-  }
-}
-
-/**
- * A linked list, oldest first. Not a `Map` or a `Set`: finding the first entry of one walks over the entries deleted
- * before it, a cost that someone who keeps creating keys could drive up.
- */
-class List {
-  head: Link | null = null;
-  tail: Link | null = null;
-
-  append(link: Link): void {
-    link.remove();
-    link.list = this;
-    link.prev = this.tail;
-    if (this.tail) this.tail.next = link;
-    else this.head = link;
-    this.tail = link;
-  }
-}
-
 class StoreRecord {
   readonly key: string;
   /** The hits of the longest window, oldest first; never more than that window's `max`. */
   readonly times: number[] = [];
   /** The place by last hit. */
-  readonly recency = new Link(this);
+  readonly recency = new Link<StoreRecord>(this);
   /** The place in `counted` or `held`. */
-  readonly group = new Link(this);
+  readonly group = new Link<StoreRecord>(this);
 
   constructor(key: string) {
     this.key = key;
@@ -95,11 +55,11 @@ export class WindowStore {
   readonly #maxKeys: number;
   readonly #records = new Map<string, StoreRecord>();
   /** Every record, by its last hit. */
-  readonly #recency = new List();
+  readonly #recency = new List<StoreRecord>();
   /** Records that do not refuse, by their number of hits. */
-  readonly #counted: List[];
+  readonly #counted: List<StoreRecord>[];
   /** Records that refuse, by the longest window that refuses, for `ms` after their last hit. */
-  readonly #held: List[];
+  readonly #held: List<StoreRecord>[];
   #now = 0;
   /** How many records the calls so far have touched; the tests hold the work per call to a limit with it. */
   visited = 0;
@@ -109,8 +69,8 @@ export class WindowStore {
     this.#longest = Math.max(...windows.map(({ ms }) => ms));
     this.#maxKeys = maxKeys;
     const most = Math.max(...windows.map(({ max }) => max));
-    this.#counted = Array.from({ length: most + 1 }, () => new List());
-    this.#held = windows.map(() => new List());
+    this.#counted = Array.from({ length: most + 1 }, () => new List<StoreRecord>());
+    this.#held = windows.map(() => new List<StoreRecord>());
   }
 
   get size(): number {
@@ -129,7 +89,7 @@ export class WindowStore {
     if (this.#records.size < this.#maxKeys || this.#fewestHits()) return null;
     let waitMs = Number.POSITIVE_INFINITY;
     this.#held.forEach(({ head }, i) => {
-      if (head) waitMs = Math.min(waitMs, head.record.last + this.#ms(i) - now);
+      if (head) waitMs = Math.min(waitMs, head.item.last + this.#ms(i) - now);
     });
     return { waitMs: Math.max(1, waitMs), window: null };
   }
@@ -213,17 +173,17 @@ export class WindowStore {
   /** Drops records that are empty by now and releases those that no longer refuse, two from each list at most. */
   #tidy(): void {
     for (let i = 0; i < 2; i += 1) {
-      const oldest = this.#recency.head?.record;
+      const oldest = this.#recency.head?.item;
       if (oldest && oldest.last + this.#longest <= this.#now) this.#drop(oldest);
       this.#held.forEach(({ head }, window) => {
-        if (head && head.record.last + this.#ms(window) <= this.#now) this.#place(head.record);
+        if (head && head.item.last + this.#ms(window) <= this.#now) this.#place(head.item);
       });
     }
   }
 
   /** The record to forget when room is needed; null when every record refuses. */
   #fewestHits(): StoreRecord | null {
-    for (const { head } of this.#counted) if (head) return head.record;
+    for (const { head } of this.#counted) if (head) return head.item;
     return null;
   }
 }
