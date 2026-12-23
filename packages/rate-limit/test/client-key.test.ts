@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type ClientKeyOptions, createClientKey } from '../src/index.ts';
+import { type ClientKeyOptions, createClientKey, createLimiter } from '../src/index.ts';
 
 const TRUSTED: ClientKeyOptions = { proxy: { trusted: ['10.0.0.0/8'] } };
 const PROXY = '10.0.0.2';
@@ -55,9 +55,15 @@ describe('proxy: { trusted }', () => {
     ['an empty last entry', '198.51.100.9,'],
     ['nonsense last', '198.51.100.9, x'],
     ['nonsense behind a trusted entry', '198.51.100.9, x, 10.0.0.3'],
-    ['a zone', 'fe80::1%eth0]'],
+    ['a zone with a bracket', 'fe80::1%eth0]'],
   ])('falls back to the socket: %s', (_name, xff) => {
     expect(forwarded(TRUSTED, PROXY, xff)).toBe(PROXY);
+  });
+
+  it('gives an address one key whatever its zone', () => {
+    for (const xff of ['fe80::1', 'fe80::1%eth0', 'fe80::1%eth1', '[fe80::1%eth0]:443']) {
+      expect(forwarded(TRUSTED, PROXY, xff)).toBe('fe80::/64');
+    }
   });
 
   it('accepts entries with a port', () => {
@@ -119,6 +125,22 @@ describe('proxy: { hops }', () => {
     expect(forwarded({ proxy: { hops: 1 } }, '192.0.2.1')).toBe('unknown');
     expect(forwarded({ proxy: { hops: 1 } }, undefined, '198.51.100.9, x')).toBe('unknown');
   });
+});
+
+it('reads only headers that are there, whatever the name', () => {
+  for (const clientIpHeader of ['constructor', 'x-real-ip']) {
+    const clientKey = createClientKey({ proxy: { trusted: [PROXY], clientIpHeader } });
+    expect(clientKey({ remoteAddress: PROXY, headers: {} })).toBe(PROXY);
+    const own = { [clientIpHeader]: 7 } as unknown as Record<string, string>;
+    expect(clientKey({ remoteAddress: PROXY, headers: own })).toBe(PROXY);
+  }
+});
+
+it('takes lists that cannot be changed', () => {
+  const settings = { proxy: { trusted: [PROXY] } } as const;
+  expect(forwarded(settings, PROXY, '198.51.100.9')).toBe('198.51.100.9');
+  const windows = [{ max: 1, seconds: 10 }] as const;
+  expect(createLimiter({ windows }).hit('k').allowed).toBe(true);
 });
 
 it('never throws for what a request contains', () => {

@@ -3,7 +3,7 @@ import { digest, type StoreWindow, WindowStore } from './store.ts';
 
 export interface LimiterOptions {
   /** One to four windows; a hit must fit into all of them. `max` is 1 to 1000, `seconds` 1 to 604800 (a week). */
-  windows: { max: number; seconds: number }[];
+  windows: readonly { readonly max: number; readonly seconds: number }[];
   /** How many keys are remembered at a time: 100 to 100000, 10000 by default. */
   maxKeys?: number;
   /** Milliseconds, for tests. The default does not follow the system time. */

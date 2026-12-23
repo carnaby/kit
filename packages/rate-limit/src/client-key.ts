@@ -20,7 +20,10 @@ export interface ClientKeyOptions {
    * - `{ hops }`: only for a runtime that does not show the connection's address. The client is the `hops`-th entry of
    *   `X-Forwarded-For` from the right. Safe only if nobody can reach the application past the proxy.
    */
-  proxy: 'none' | { trusted: string[]; clientIpHeader?: string } | { hops: number };
+  proxy:
+    | 'none'
+    | { readonly trusted: readonly string[]; readonly clientIpHeader?: string }
+    | { readonly hops: number };
   /** How much of an IPv6 address identifies a client: 64 (the default) down to 48 bits. */
   ipv6Prefix?: number;
 }
@@ -30,11 +33,12 @@ const UNKNOWN = 'unknown';
 const FORWARDED = 'x-forwarded-for';
 
 function header(headers: ClientSource['headers'], name: string): string {
-  const value =
-    typeof (headers as Headers).get === 'function'
-      ? (headers as Headers).get(name)
-      : (headers as Record<string, string | string[] | undefined>)[name];
-  return Array.isArray(value) ? value.join(',') : (value ?? '');
+  let value: unknown;
+  if (typeof (headers as Headers).get === 'function') value = (headers as Headers).get(name);
+  // Only a header of the request itself, not what every object has, such as `constructor`.
+  else if (Object.hasOwn(headers, name)) value = (headers as Record<string, unknown>)[name];
+  if (Array.isArray(value)) return value.join(',');
+  return typeof value === 'string' ? value : '';
 }
 
 /** One entry of `X-Forwarded-For`; some proxies add the port. */
