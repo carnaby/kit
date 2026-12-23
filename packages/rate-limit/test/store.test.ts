@@ -111,13 +111,19 @@ describe('a full store', () => {
     expect(hit(store, 'new', 1_000)).toBe(true);
   });
 
-  it('drops empty records before live ones', () => {
+  it('drops empty records before live ones, whatever they counted', () => {
     const store = new WindowStore(FIVE, 100);
-    count(99, (i) => hit(store, `old ${i}`, 0));
-    count(4, () => hit(store, 'old 0', 0));
+    for (let i = 0; i < 99; i += 1) count(4, () => hit(store, `old ${i}`, 0));
     hit(store, 'live', 899_999);
     hit(store, 'new', 900_001);
     expect(count(10, () => hit(store, 'live', 900_002))).toBe(4);
+  });
+
+  it('frees the memory of old keys while others are used', () => {
+    const store = new WindowStore(FIVE, 100);
+    count(100, (i) => hit(store, `old ${i}`, 0));
+    count(50, () => store.check('one', 900_000) === null);
+    expect(store.size).toBe(0);
   });
 
   it('never holds more than maxKeys', () => {
