@@ -30,6 +30,8 @@ export type LoginAttempt =
       retryAfterSeconds: number;
       /** For your log only. Tell the user the same thing whatever it is. */
       reason: 'client' | 'account' | 'busy' | 'full';
+      /** Does nothing; it lets `using attempt = await guard.begin(...)` work for a refusal too. */
+      [Symbol.dispose](): void;
     }
   | {
       allowed: true;
@@ -80,6 +82,10 @@ function readLimits(limits: unknown, name: string, quarter: number, day: number,
   ];
 }
 
+function refusedAttempt(reason: 'client' | 'account' | 'busy' | 'full', waitMs: number): LoginAttempt {
+  return { allowed: false, reason, retryAfterSeconds: retryAfterSeconds(waitMs), [Symbol.dispose]() {} };
+}
+
 /** One key for every spelling. Never shortened first: padding would then give one account many keys. */
 function accountKey(account: unknown): string {
   if (typeof account !== 'string') throw new TypeError(`${PREFIX}account must be a string`);
@@ -127,11 +133,7 @@ export function buildLoginGuard(options: LoginGuardOptions, maxKeys: number): Lo
         if (refusal && refusal.waitMs > (refused?.waitMs ?? 0)) refused = { ...refusal, reason };
       }
       if (refused) {
-        return {
-          allowed: false,
-          reason: refused.window === null ? 'full' : refused.reason,
-          retryAfterSeconds: retryAfterSeconds(refused.waitMs),
-        };
+        return refusedAttempt(refused.window === null ? 'full' : refused.reason, refused.waitMs);
       }
       const hits: Hit[] = limits.map(({ store, key }) => store.add(key, now));
 
@@ -148,7 +150,7 @@ export function buildLoginGuard(options: LoginGuardOptions, maxKeys: number): Lo
       slot = await gate.enter(client, known, () => settle(false));
       if (!slot) {
         settle(true);
-        return { allowed: false, reason: 'busy', retryAfterSeconds: 1 };
+        return refusedAttempt('busy', 1000);
       }
       return {
         allowed: true,

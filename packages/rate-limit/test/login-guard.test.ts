@@ -42,7 +42,7 @@ describe('an attack on one account', () => {
   it('lets the owner in from a known address while others attack the account', async () => {
     await succeed(HOME, OWNER);
     for (let i = 0; i < 20; i += 1) await fail(`198.51.100.${i}`, OWNER);
-    expect(await guard.begin({ client: '203.0.113.9', account: OWNER })).toEqual({
+    expect(await guard.begin({ client: '203.0.113.9', account: OWNER })).toMatchObject({
       allowed: false,
       reason: 'account',
       retryAfterSeconds: 900,
@@ -90,7 +90,7 @@ describe('the client limit', () => {
   it('holds over all accounts, known or not', async () => {
     await succeed(HOME, OWNER);
     for (let i = 0; i < 5; i += 1) await fail(HOME, `user${i}`);
-    expect(await guard.begin({ client: HOME, account: 'user9' })).toEqual({
+    expect(await guard.begin({ client: HOME, account: 'user9' })).toMatchObject({
       allowed: false,
       reason: 'client',
       retryAfterSeconds: 900,
@@ -202,6 +202,22 @@ describe('what counts', () => {
     expect(await probe('203.0.113.9', OWNER, one)).toBe('allowed');
   });
 
+  it('a refused attempt can be declared with using too', async () => {
+    const one = createLoginGuard({ now: () => t, maxConcurrent: 1 });
+    const allowedIn = async (client: string) => {
+      using attempt = await one.begin({ client, account: OWNER });
+      return attempt.allowed ? 'allowed' : attempt.reason;
+    };
+    for (let i = 0; i < 5; i += 1) expect(await allowedIn(HOME)).toBe('allowed');
+    expect(await allowedIn(HOME)).toBe('client');
+    const other = '203.0.113.9';
+    const running = await allowed(other, OWNER, one);
+    const waiting = one.begin({ client: other, account: OWNER });
+    expect(await allowedIn(other)).toBe('busy');
+    running.passed();
+    await waiting;
+  });
+
   it('leaving the block after an outcome changes nothing', async () => {
     for (let i = 0; i < 10; i += 1) {
       using attempt = await allowed(HOME, OWNER);
@@ -215,7 +231,7 @@ describe('what counts', () => {
     const running = await allowed(HOME, OWNER, one);
     const waiting = one.begin({ client: HOME, account: OWNER });
     for (let i = 0; i < 50; i += 1) {
-      expect(await one.begin({ client: HOME, account: OWNER })).toEqual({
+      expect(await one.begin({ client: HOME, account: OWNER })).toMatchObject({
         allowed: false,
         reason: 'busy',
         retryAfterSeconds: 1,
@@ -330,7 +346,7 @@ describe('a full memory', () => {
   it('refuses new clients when every one it remembers is refused', async () => {
     const small = buildLoginGuard({ now: () => t, client: { per15Minutes: 1 } }, 100);
     for (let i = 0; i < 100; i += 1) await fail(`198.51.100.${i}`, `user${i}`, small);
-    expect(await small.begin({ client: HOME, account: OWNER })).toEqual({
+    expect(await small.begin({ client: HOME, account: OWNER })).toMatchObject({
       allowed: false,
       reason: 'full',
       retryAfterSeconds: 900,
