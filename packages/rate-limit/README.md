@@ -82,7 +82,8 @@ if (!decision.allowed) {
   fill the memory with made-up texts.
 - **What it takes to fill the memory:** `maxKeys` times the smallest `max`, within that window. With 5 hits in 15 minutes
   and 10000 keys that is 50000 requests, about 60 a second, and new clients are then refused. One IPv6 /48, which a
-  single customer can have, holds 65536 client keys. For a strict limit per client use `ipv6Prefix: 48`, or put a
+  single customer can have, holds 65536 client keys. A longer window keeps them out for longer: with the 20 in 24 hours
+  above, 200000 requests do it for almost a day. For a strict limit per client use `ipv6Prefix: 48`, or put a
   second limiter with such a key in front, and raise `maxKeys`.
 
 ## Signing in
@@ -128,13 +129,14 @@ you cannot use it, call `attempt.failed()` in a `finally`.
 - **The queue.** 4 checks run at a time (`maxConcurrent`); 16 more wait for up to 10 seconds, with 8 seats of their own
   for known clients, who go first. One client has at most 2 places, running or waiting; so do all known clients of one
   account together, and the strangers of one IPv6 /48 have 4. A check without an outcome after 60 seconds is a failure.
-- **`client`** is a key from `createClientKey`. A raw address works like its key.
+- **`client`** is a key from `createClientKey`. A raw address works like its key with the default `ipv6Prefix`.
 - **`account`** is what the user typed, or an id. Case, surrounding spaces and full-width letters make no difference.
   Texts over 512 characters all count as one account. Check that it is a string, and limit the size of the request body.
 - **One account, one text.** If your lookup finds an account by more than one text (a user name and an e-mail, or a
-  database that ignores accents), each of them gets a limit of its own. Find the account first and pass its id or its
-  stored name, and what the user typed only when there is none. The price: after 20 failures, two spellings refused
-  together tell that the account exists.
+  database that ignores accents), each of them gets limits of its own: more guesses, more right steps and more places in
+  the queue, so somebody with one account can then keep the others out. In such an application find the account first and
+  pass `account: user?.id ?? email`. The price: after 20 failures, two spellings refused together tell that the account
+  exists.
 
 | `reason`    | What refused                                                                                                                    |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
@@ -271,7 +273,7 @@ betterAuth({
 
 Keys are stored as hashes, so their length does not matter and addresses do not end up in a memory dump. Measured on
 Node 24: a limiter with 10000 keys takes about 5 MB with 5 hits per key and 100 MB with 1000. A login guard starts
-empty and takes about 120 MB after an attack that fills its memory (50000 clients, networks and accounts each) with one
+empty and takes about 80 MB after an attack that fills its memory (50000 clients, networks and accounts each) with one
 failure per key. The most it can take, with every limit used up on every key, is about 240 MB.
 
 ## Errors

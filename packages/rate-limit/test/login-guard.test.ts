@@ -123,6 +123,21 @@ describe('an attacker with an account of their own', () => {
     expect(await other).toMatchObject({ allowed: true });
   });
 
+  it('known clients take no place from the strangers of their /48', async () => {
+    const wide = createLoginGuard({ now: () => t, maxConcurrent: 16 });
+    for (let i = 0; i < 4; i += 1) {
+      (await allowed(`2001:db8:1:${i}::/64`, `user${i}`, wide)).succeeded();
+      await allowed(`2001:db8:1:${i}::/64`, `user${i}`, wide);
+    }
+    expect(await probe('2001:db8:1:ffff::/64', 'user99', wide)).toBe('allowed');
+  });
+
+  it('may not get new right steps by resetting the password', async () => {
+    for (let i = 0; i < 30; i += 1) await succeed(HOME, MALLORY);
+    guard.resetAccount({ account: MALLORY, client: HOME });
+    expect(await probe(HOME, MALLORY)).toBe('client');
+  });
+
   it('may sign in 30 times in 15 minutes', async () => {
     for (let i = 0; i < 30; i += 1) {
       const attempt = await allowed(HOME, MALLORY);
@@ -197,6 +212,14 @@ describe('the client limit', () => {
     expect(await probe('2001:db8:1:1::/64', 'user99')).toBe('client');
     for (let i = 0; i < 5; i += 1) await fail('2001:db8:1:1::/64', OWNER);
     expect(await probe('2001:db8:1:1::/64', OWNER)).toBe('client');
+  });
+
+  it('does not count failures of known clients against their /48', async () => {
+    for (let i = 0; i < 4; i += 1) {
+      await succeed(`2001:db8:1:${i}::/64`, `user${i}`);
+      for (let n = 0; n < 5; n += 1) await fail(`2001:db8:1:${i}::/64`, `user${i}`);
+    }
+    expect(await probe('2001:db8:1:ffff::/64', 'user99')).toBe('allowed');
   });
 
   it('gives a right attempt back to the /48 too', async () => {
